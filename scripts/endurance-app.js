@@ -120,7 +120,7 @@ export function checkDurationCompliance(actualWallClockMs, targetMs) {
   };
 }
 
-export function computeWindowSummary(snapshots) {
+export function computeWindowSummary(snapshots, { warmupAlreadyExcluded = false } = {}) {
   const numeric = snapshots.filter((s) => s?.backend && typeof s.backend === "object" && typeof s.backend.rssMb === "number");
   if (!numeric.length) {
     return {
@@ -132,7 +132,9 @@ export function computeWindowSummary(snapshots) {
       note: "A positive slope alone does not establish a leak, nor does a negative slope prove stability.",
     };
   }
-  const warmupCount = numeric.length >= 6 ? Math.max(1, Math.floor(numeric.length * 0.15)) : 0;
+  const warmupCount = !warmupAlreadyExcluded && numeric.length >= 6
+    ? Math.max(1, Math.floor(numeric.length * 0.15))
+    : 0;
   const steady = numeric.slice(warmupCount);
   const avg = (arr, fn) => {
     const vals = arr.map(fn).filter((v) => typeof v === "number" && Number.isFinite(v));
@@ -241,14 +243,197 @@ function summarizeSeries(values) {
   };
 }
 
-function linearSlopePerMin(points, readVal) {
-  const valid = points.filter((s) => typeof readVal(s) === "number" && Number.isFinite(readVal(s)));
+function round4(n) {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+function readElapsedMin(point) {
+  if (!point || typeof point !== "object") return NaN;
+  if (typeof point.elapsedMs === "number" && Number.isFinite(point.elapsedMs)) {
+    return point.elapsedMs / 60_000;
+  }
+  if (typeof point.elapsedSec === "number" && Number.isFinite(point.elapsedSec)) {
+    return point.elapsedSec / 60;
+  }
+  return NaN;
+}
+
+/**
+ * Legacy 2-point estimator retained solely for transparent side-by-side
+ * comparison when recalculating historical v3/v4/v5 endurance reports.
+ */
+export function legacyTwoPointSlopePerMin(points, readVal) {
+  const valid = (Array.isArray(points) ? points : []).filter((s) => {
+    const t = readElapsedMin(s);
+    const y = readVal(s);
+    return Number.isFinite(t) && typeof y === "number" && Number.isFinite(y);
+  });
   if (valid.length < 2) return null;
   const startPt = valid[Math.min(1, valid.length - 1)];
   const endPt = valid[valid.length - 1];
-  const dMin = (endPt.elapsedSec - startPt.elapsedSec) / 60;
+  const dMin = readElapsedMin(endPt) - readElapsedMin(startPt);
   if (dMin <= 0) return null;
-  return Math.round(((readVal(endPt) - readVal(startPt)) / dMin) * 100) / 100;
+  return round4((readVal(endPt) - readVal(startPt)) / dMin);
+}
+
+/**
+ * Ordinary least-squares linear regression + robust Theil-Sen median slope
+ * over all valid observations using actual elapsed timestamps in minutes.
+ */
+export function analyzeMemoryTrend(points, readVal) {
+  const obs = [];
+  for (let i = 0; i < (Array.isArray(points) ? points.length : 0); i += 1) {
+    const p = points[i];
+    const t = readElapsedMin(p);
+    const y = readVal(p);
+    if (Number.isFinite(t) && typeof y === "number" && Number.isFinite(y)) {
+      obs.push({ t, y, order: i });
+    }
+  }
+  if (obs.length < 2) return null;
+  obs.sort((a, b) => (a.t !== b.t ? a.t - b.t : a.order - b.order));
+
+  const n = obs.length;
+  const tMin = obs[0].t;
+  const tMax = obs[n - 1].t;
+  const timeSpanMin = tMax - tMin;
+  if (!(timeSpanMin > 0)) return null;
+
+  let sumT = 0;
+  let sumY = 0;
+  let minMb = Infinity;
+  let maxMb = -Infinity;
+  for (const pt of obs) {
+    sumT += pt.t;
+    sumY += pt.y;
+    if (pt.y < minMb) minMb = pt.y;
+    if (pt.y > maxMb) maxMb = pt.y;
+  }
+  const meanT = sumT / n;
+  const meanY = sumY / n;
+
+  let varT = 0;
+  let covTY = 0;
+  let ssTot = 0;
+  for (const pt of obs) {
+    const dt = pt.t - meanT;
+    const dy = pt.y - meanY;
+    varT += dt * dt;
+    covTY += dt * dy;
+    ssTot += dy * dy;
+  }
+  if (!(varT > 0)) return null;
+
+  const slope = covTY / varT;
+  const intercept = meanY - slope * meanT;
+  let ssRes = 0;
+  for (const pt of obs) {
+    const err = pt.y - (intercept + slope * pt.t);
+    ssRes += err * err;
+  }
+  const rSquared = ssTot === 0 ? 1 : Math.max(0, Math.min(1, 1 - ssRes / ssTot));
+
+  // Robust Theil-Sen median pairwise slope (capped sample size keeps runtime bounded).
+  const tsObs = n <= 250
+    ? obs
+    : Array.from({ length: 250 }, (_, k) => obs[Math.round((k * (n - 1)) / 249)]);
+  const pairSlopes = [];
+  for (let i = 0; i < tsObs.length; i += 1) {
+    for (let j = i + 1; j < tsObs.length; j += 1) {
+      const dt = tsObs[j].t - tsObs[i].t;
+      if (dt > 0) pairSlopes.push((tsObs[j].y - tsObs[i].y) / dt);
+    }
+  }
+  let theilSenSlope = null;
+  if (pairSlopes.length) {
+    pairSlopes.sort((a, b) => a - b);
+    const mid = Math.floor(pairSlopes.length / 2);
+    theilSenSlope = pairSlopes.length % 2 === 1
+      ? pairSlopes[mid]
+      : (pairSlopes[mid - 1] + pairSlopes[mid]) / 2;
+  }
+
+  const firstMb = obs[0].y;
+  const lastMb = obs[n - 1].y;
+  const endpointDeltaMb = lastMb - firstMb;
+  const endpointSlopeMbPerMin = endpointDeltaMb / timeSpanMin;
+
+  return {
+    sampleCount: n,
+    timeSpanMin: round4(timeSpanMin),
+    olsSlopeMbPerMin: round4(slope),
+    rSquared: round4(rSquared),
+    theilSenSlopeMbPerMin: theilSenSlope === null ? null : round4(theilSenSlope),
+    endpointDeltaMb: round4(endpointDeltaMb),
+    endpointSlopeMbPerMin: round4(endpointSlopeMbPerMin),
+    firstMb: round4(firstMb),
+    lastMb: round4(lastMb),
+    minMb: round4(minMb),
+    maxMb: round4(maxMb),
+  };
+}
+
+export function linearSlopePerMin(points, readVal) {
+  return analyzeMemoryTrend(points, readVal)?.olsSlopeMbPerMin ?? null;
+}
+
+/**
+ * Pure recalculation helper for existing historical endurance JSON reports.
+ * Leaves the input object untouched, isolates the final backend PID in recovery
+ * mode, applies warm-up exclusion exactly once, and computes OLS + Theil-Sen
+ * memory trends alongside the legacy 2-point estimate for transparency.
+ */
+export function recalculateReportTrends(report, { warmupFraction = 0.15 } = {}) {
+  const snapshots = Array.isArray(report?.snapshots) ? report.snapshots : [];
+  const mode = report?.mode || (report?.restartVerified === "NOT_APPLICABLE_UNINTERRUPTED_MODE" ? "uninterrupted" : "recovery");
+  const backendSnaps = snapshots.filter((s) => s?.backend && typeof s.backend === "object" && typeof s.backend.pid === "number");
+  const finalPid = backendSnaps.length ? backendSnaps[backendSnaps.length - 1].backend.pid : null;
+  const scoped = mode === "recovery" && finalPid !== null
+    ? snapshots.filter((s) => s?.backend?.pid === finalPid)
+    : snapshots;
+
+  const warmupExcludedCount = scoped.length >= 6
+    ? Math.max(1, Math.floor(scoped.length * warmupFraction))
+    : 0;
+  const steady = scoped.slice(warmupExcludedCount);
+
+  const memoryTrends = {
+    rssMb: analyzeMemoryTrend(steady, (s) => s?.backend?.rssMb),
+    heapUsedMb: analyzeMemoryTrend(steady, (s) => s?.backend?.heapUsedMb),
+    heapTotalMb: analyzeMemoryTrend(steady, (s) => s?.backend?.heapTotalMb),
+    externalMb: analyzeMemoryTrend(steady, (s) => s?.backend?.externalMb),
+    arrayBuffersMb: analyzeMemoryTrend(steady, (s) => s?.backend?.arrayBuffersMb),
+  };
+  const legacyTwoPointComparison = {
+    rssMbPerMin: legacyTwoPointSlopePerMin(steady, (s) => s?.backend?.rssMb),
+    heapUsedMbPerMin: legacyTwoPointSlopePerMin(steady, (s) => s?.backend?.heapUsedMb),
+    externalMbPerMin: legacyTwoPointSlopePerMin(steady, (s) => s?.backend?.externalMb),
+  };
+  const windowSummary = {
+    ...computeWindowSummary(steady, { warmupAlreadyExcluded: true }),
+    warmupExcludedCount,
+  };
+
+  return {
+    sourceSchemaVersion: report?.schemaVersion ?? null,
+    mode,
+    slopeScope: mode === "recovery" && finalPid !== null
+      ? `steady_state_post_restart_pid_${finalPid}`
+      : "steady_state_all_snapshots",
+    totalSnapshots: snapshots.length,
+    scopedSnapshots: scoped.length,
+    warmupExcludedCount,
+    steadyStateCount: steady.length,
+    backendRssSlopeMbPerMin: memoryTrends.rssMb?.olsSlopeMbPerMin ?? null,
+    backendHeapSlopeMbPerMin: memoryTrends.heapUsedMb?.olsSlopeMbPerMin ?? null,
+    backendHeapTotalSlopeMbPerMin: memoryTrends.heapTotalMb?.olsSlopeMbPerMin ?? null,
+    backendExternalSlopeMbPerMin: memoryTrends.externalMb?.olsSlopeMbPerMin ?? null,
+    backendArrayBuffersSlopeMbPerMin: memoryTrends.arrayBuffersMb?.olsSlopeMbPerMin ?? null,
+    memoryTrends,
+    legacyTwoPointComparison,
+    windowSummary,
+    note: "A positive slope alone does not establish a leak, nor does a negative slope prove stability.",
+  };
 }
 
 function dirSizeBytes(dir) {
@@ -407,6 +592,13 @@ async function tryLoadPlaywright() {
 
 async function main() {
   const argv = process.argv.slice(2);
+  const recalcFlag = argv.find((a) => a.startsWith("--recalculate="));
+  if (recalcFlag) {
+    const inputPath = resolve(recalcFlag.slice("--recalculate=".length));
+    const parsed = JSON.parse(readFileSync(inputPath, "utf8"));
+    console.log(JSON.stringify(recalculateReportTrends(parsed), null, 2));
+    return;
+  }
   const durationLabel = getDurationArg(argv);
   const mode = parseModeArg(argv);
   const browserPolicy = parseBrowserPolicy(argv);
@@ -437,6 +629,7 @@ async function main() {
   const allLatenciesMs = [];
   const opBuckets = {
     nav: [],
+    readiness: [],
     tasks: [],
     reminders: [],
     docsIndex: [],
@@ -532,9 +725,9 @@ async function main() {
       cycles += 1;
       const c0 = performance.now();
       try {
-        // 1. Conversation & multi-page navigation
+        // 1. Conversation & multi-page navigation (separate /api/beta/readiness from static HTML nav)
         const target = pages[cycles % pages.length];
-        await recordOp("nav", async () => {
+        await recordOp(target === "/api/beta/readiness" ? "readiness" : "nav", async () => {
           const navRes = await fetch(`${backend.origin}${target}`);
           if (!navRes.ok) throw new Error(`${target} returned HTTP ${navRes.status}`);
         });
@@ -731,7 +924,8 @@ async function main() {
           const backendStats = bStatsRes.ok ? await bStatsRes.json() : null;
 
           snapshots.push({
-            elapsedSec: Math.round((now - t0) / 1000),
+            elapsedMs: Math.round(now - t0),
+            elapsedSec: Math.round(((now - t0) / 1000) * 1000) / 1000,
             cycles,
             errors,
             backend: backendStats || "NOT_MEASURED",
@@ -775,18 +969,11 @@ async function main() {
       Object.entries(opBuckets).map(([k, vals]) => [k, summarizeSeries(vals)]),
     );
 
-    const finalPid = finalBackendStats?.pid ?? null;
-    const scopedSnapshots = mode === "recovery" && finalPid !== null
-      ? snapshots.filter((s) => s.backend?.pid === finalPid)
-      : snapshots;
-    const warmupExcluded = scopedSnapshots.length >= 6 ? Math.max(1, Math.floor(scopedSnapshots.length * 0.15)) : 0;
-    const steadySnapshots = scopedSnapshots.slice(warmupExcluded);
-    const rssSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.rssMb);
-    const heapSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.heapUsedMb);
-    const heapTotalSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.heapTotalMb);
-    const extSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.externalMb);
-    const arrayBuffersSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.arrayBuffersMb);
-    const windowSummary = computeWindowSummary(scopedSnapshots);
+    const recalculated = recalculateReportTrends({
+      schemaVersion: 6,
+      mode,
+      snapshots,
+    });
     const outstandingOperations = {
       activeRequests: finalBackendStats?.activeRequests ?? null,
       pendingApprovals: finalBackendStats?.pendingApprovals ?? null,
@@ -807,7 +994,7 @@ async function main() {
     });
 
     const report = {
-      schemaVersion: 5,
+      schemaVersion: 6,
       classification,
       mode,
       browserPolicy,
@@ -854,13 +1041,14 @@ async function main() {
         browserNavP95: pct(opBuckets.browserNav, 95),
       },
       operationLatencyMs,
-      backendRssSlopeMbPerMin: rssSlopeSamePid,
-      backendHeapSlopeMbPerMin: heapSlopeSamePid,
-      backendHeapTotalSlopeMbPerMin: heapTotalSlopeSamePid,
-      backendExternalSlopeMbPerMin: extSlopeSamePid,
-      backendArrayBuffersSlopeMbPerMin: arrayBuffersSlopeSamePid,
-      slopeScope: mode === "recovery" && finalPid !== null ? `steady_state_post_restart_pid_${finalPid}` : "steady_state_all_snapshots",
-      windowSummary,
+      backendRssSlopeMbPerMin: recalculated.backendRssSlopeMbPerMin,
+      backendHeapSlopeMbPerMin: recalculated.backendHeapSlopeMbPerMin,
+      backendHeapTotalSlopeMbPerMin: recalculated.backendHeapTotalSlopeMbPerMin,
+      backendExternalSlopeMbPerMin: recalculated.backendExternalSlopeMbPerMin,
+      backendArrayBuffersSlopeMbPerMin: recalculated.backendArrayBuffersSlopeMbPerMin,
+      memoryTrends: recalculated.memoryTrends,
+      slopeScope: recalculated.slopeScope,
+      windowSummary: recalculated.windowSummary,
       finalStores: collectPerStoreMetrics(dataDir),
       acceptance,
       snapshots,
