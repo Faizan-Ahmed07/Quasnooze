@@ -20,13 +20,21 @@ on:
         options:
           - "ubuntu-latest"
           - "windows-latest"
+      mode:
+        description: "Endurance mode (recovery restarts backend mid-run; uninterrupted stays up)"
+        required: false
+        type: choice
+        default: "recovery"
+        options:
+          - "recovery"
+          - "uninterrupted"
 
 permissions:
   contents: read
 
 jobs:
   endurance:
-    name: Application endurance (${{ inputs.os }} · ${{ inputs.duration }})
+    name: Application endurance (${{ inputs.os }} · ${{ inputs.duration }} · ${{ inputs.mode || 'recovery' }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 150
     steps:
@@ -60,18 +68,19 @@ jobs:
         shell: bash
         env:
           ENDURANCE_DURATION: ${{ inputs.duration }}
+          ENDURANCE_MODE: ${{ inputs.mode || 'recovery' }}
         run: |
           if [ -z "$ENDURANCE_DURATION" ]; then
             echo "ERROR: ENDURANCE_DURATION is empty. Refusing to fall back to a shorter duration." >&2
             exit 1
           fi
-          echo "Starting endurance test with requested duration: $ENDURANCE_DURATION on $RUNNER_OS"
-          node scripts/endurance-app.js --duration="$ENDURANCE_DURATION"
+          echo "Starting endurance test: duration=$ENDURANCE_DURATION mode=$ENDURANCE_MODE os=$RUNNER_OS browser=required"
+          node scripts/endurance-app.js --duration="$ENDURANCE_DURATION" --mode="$ENDURANCE_MODE" --require-browser
 
       - name: Upload endurance report artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: quasnooze-endurance-report-${{ inputs.os }}-${{ inputs.duration }}
+          name: quasnooze-endurance-report-${{ inputs.os }}-${{ inputs.duration }}-${{ inputs.mode || 'recovery' }}
           path: reports/phase10-endurance-report.json
           retention-days: 30
