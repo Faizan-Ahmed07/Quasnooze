@@ -365,6 +365,28 @@ if (hasDom) {
   // Issue #171: a human typing means the next send is not speech.
   $("message").addEventListener("input", () => { speechOriginConfidence = undefined; });
   window.addEventListener("pagehide", () => { try { recognition?.abort(); } catch {} window.speechSynthesis?.cancel(); activeRequest?.abort(); });
+  // Release listening cleanly if the active microphone disconnects or the browser drops offline.
+  navigator.mediaDevices?.addEventListener?.("devicechange", async () => {
+    if (!listening) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices?.();
+      const hasMic = Array.isArray(devices) && devices.some((d) => d.kind === "audioinput");
+      if (!hasMic) {
+        try { recognition?.abort(); } catch {}
+        setListening(false);
+        setStatus("Microphone disconnected — listening stopped. Reconnect your mic or type your message.", "error");
+      }
+    } catch { /* ignore enumeration permission errors */ }
+  });
+  window.addEventListener("offline", () => {
+    if (!listening) return;
+    const isLocalOnly = calibrationState?.localOnly !== false;
+    if (!isLocalOnly) {
+      try { recognition?.abort(); } catch {}
+      setListening(false);
+      setStatus("Offline — browser speech recognition is unavailable without a connection. Type instead or switch to local-only mode.", "error");
+    }
+  });
 
   async function checkReady() {
     try {
