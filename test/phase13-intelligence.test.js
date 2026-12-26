@@ -12,15 +12,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
 const ENTRY = join(ROOT_DIR, "src", "index.js");
-
-function sha256(buf) {
-  return createHash("sha256").update(buf).digest("hex");
-}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
