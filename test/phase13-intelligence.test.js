@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import {
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -265,11 +265,13 @@ test("Phase 13 Step 2: TRUE backend process termination & relaunch preserves rec
     assert.ok(createdWf.id);
     assert.equal(createdWf.trigger.timezone, "Asia/Kolkata");
 
-    // Verify workflow is durably written to disk BEFORE killing process 1
-    const wfStatePath = join(dataDir, "workflows.json");
-    assert.equal(existsSync(wfStatePath), true);
+    // REAL process termination FIRST so no live server races with the test fixture update
+    await stopChild(srv1.child);
+    assert.notEqual(srv1.child.exitCode, null);
+    srv1 = null;
 
-    // Inject an in-flight uncertain execution on disk to verify restart marks RECOVERY_REQUIRED (no auto-replay)
+    // Read workflows.json directly (fails loudly with ENOENT if not durably persisted before exit)
+    const wfStatePath = join(dataDir, "workflows.json");
     const rawBeforeKill = JSON.parse(readFileSync(wfStatePath, "utf8"));
     rawBeforeKill.executions = rawBeforeKill.executions || [];
     rawBeforeKill.executions.push({
@@ -291,12 +293,9 @@ test("Phase 13 Step 2: TRUE backend process termination & relaunch preserves rec
       status: "in_flight",
       startedAt: "2026-10-23T11:30:00.000Z",
     };
-    writeFileSync(wfStatePath, JSON.stringify(rawBeforeKill, null, 2), "utf8");
-
-    // REAL process termination
-    await stopChild(srv1.child);
-    assert.notEqual(srv1.child.exitCode, null);
-    srv1 = null;
+    const tmpStatePath = `${wfStatePath}.tmp`;
+    writeFileSync(tmpStatePath, JSON.stringify(rawBeforeKill, null, 2), "utf8");
+    renameSync(tmpStatePath, wfStatePath);
 
     // Process 2: launch BRAND-NEW backend process on the exact same isolated directories
     srv2 = await startBackend();
