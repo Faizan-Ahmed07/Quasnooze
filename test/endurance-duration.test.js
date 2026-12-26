@@ -1,7 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { parseDurationMs, getDurationArg, checkDurationCompliance } from "../scripts/endurance-app.js";
+import {
+  parseDurationMs,
+  getDurationArg,
+  parseModeArg,
+  parseBrowserPolicy,
+  checkDurationCompliance,
+  computeWindowSummary,
+  evaluateAcceptance,
+} from "../scripts/endurance-app.js";
 
 test("endurance duration parsing accepts valid positive durations", () => {
   assert.equal(parseDurationMs("5s"), 5_000);
@@ -57,4 +65,119 @@ test("checkDurationCompliance strictly enforces actualWallClockMs >= requested d
 
   const ok = checkDurationCompliance(1_800_120, 1_800_000);
   assert.equal(ok.ok, true);
+});
+
+test("parseModeArg and parseBrowserPolicy strictly validate CLI flags", () => {
+  assert.equal(parseModeArg([]), "recovery");
+  assert.equal(parseModeArg(["--mode=uninterrupted"]), "uninterrupted");
+  assert.equal(parseModeArg(["--mode", "recovery"]), "recovery");
+  assert.throws(() => parseModeArg(["--mode=invalid"]), /Invalid --mode/);
+  assert.throws(() => parseModeArg(["--mode"]), /Missing value/);
+
+  assert.equal(parseBrowserPolicy([]), "optional");
+  assert.equal(parseBrowserPolicy(["--require-browser"]), "required");
+  assert.equal(parseBrowserPolicy(["--backend-only"]), "backend_only");
+  assert.throws(() => parseBrowserPolicy(["--require-browser", "--backend-only"]), /Cannot pass both/);
+});
+
+test("evaluateAcceptance rejects missing Chromium in required mode, missing telemetry & unresolved ops", () => {
+  const fullStats = {
+    rssMb: 90,
+    heapUsedMb: 18,
+    heapTotalMb: 28,
+    externalMb: 4,
+    arrayBuffersMb: 0.2,
+    eventLoopP50Ms: 20,
+    eventLoopP99Ms: 25,
+    activeHandles: 6,
+    activeRequests: 0,
+    pendingApprovals: 0,
+  };
+  const passing = evaluateAcceptance({
+    mode: "recovery",
+    browserPolicy: "required",
+    browserMode: "chromium_connected",
+    browserPageVisits: 12,
+    durationCompliance: { ok: true },
+    cyclesCompleted: 100,
+    errors: 0,
+    persistenceVerified: true,
+    restartVerified: true,
+    demoMetricsIsolated: true,
+    outstandingOperations: { activeRequests: 0, pendingApprovals: 0 },
+    finalBackendStats: fullStats,
+  });
+  assert.equal(passing.status, "pass");
+  assert.deepEqual(passing.failedChecks, []);
+
+  const missingBrowser = evaluateAcceptance({
+    mode: "recovery",
+    browserPolicy: "required",
+    browserMode: "PLAYWRIGHT_UNAVAILABLE",
+    browserPageVisits: 0,
+    durationCompliance: { ok: true },
+    cyclesCompleted: 100,
+    errors: 0,
+    persistenceVerified: true,
+    restartVerified: true,
+    demoMetricsIsolated: true,
+    outstandingOperations: { activeRequests: 0, pendingApprovals: 0 },
+    finalBackendStats: fullStats,
+  });
+  assert.equal(missingBrowser.status, "fail");
+  assert.ok(missingBrowser.failedChecks.includes("browserCoverage"));
+
+  const backendOnlyPass = evaluateAcceptance({
+    mode: "uninterrupted",
+    browserPolicy: "backend_only",
+    browserMode: "BACKEND_ONLY_EXPLICIT",
+    browserPageVisits: 0,
+    durationCompliance: { ok: true },
+    cyclesCompleted: 100,
+    errors: 0,
+    persistenceVerified: true,
+    restartVerified: false,
+    demoMetricsIsolated: true,
+    outstandingOperations: { activeRequests: 0, pendingApprovals: 0 },
+    finalBackendStats: fullStats,
+  });
+  assert.equal(backendOnlyPass.status, "pass");
+
+  const pendingFail = evaluateAcceptance({
+    mode: "uninterrupted",
+    browserPolicy: "backend_only",
+    durationCompliance: { ok: true },
+    cyclesCompleted: 100,
+    errors: 0,
+    persistenceVerified: false,
+    demoMetricsIsolated: true,
+    outstandingOperations: { activeRequests: 1, pendingApprovals: 2 },
+    finalBackendStats: { ...fullStats, arrayBuffersMb: undefined },
+  });
+  assert.equal(pendingFail.status, "fail");
+  assert.ok(pendingFail.failedChecks.includes("persistenceVerified"));
+  assert.ok(pendingFail.failedChecks.includes("noOutstandingOperations"));
+  assert.ok(pendingFail.failedChecks.includes("telemetryComplete"));
+});
+
+test("computeWindowSummary separates warm-up from early/middle/final steady-state windows", () => {
+  const snaps = Array.from({ length: 12 }, (_, i) => ({
+    elapsedSec: (i + 1) * 10,
+    tempStorageBytes: 1000 + i * 100,
+    backend: {
+      rssMb: 80 + i,
+      heapUsedMb: 15 + i * 0.5,
+      heapTotalMb: 25,
+      externalMb: 3,
+      arrayBuffersMb: 0.2,
+      activeHandles: 6,
+      eventLoopP99Ms: 22,
+    },
+  }));
+  const summary = computeWindowSummary(snaps);
+  assert.equal(summary.warmupExcludedCount, 1);
+  assert.equal(summary.steadyStateCount, 11);
+  assert.ok(summary.early && summary.middle && summary.final);
+  assert.ok(summary.final.rssMbAvg > summary.early.rssMbAvg);
+  assert.match(summary.note, /does not establish a leak/i);
 });
