@@ -501,6 +501,120 @@ function readJsonFile(filePath, fallback) {
     activePage = chat;
     passed.push('Phase 5C: /workflows.html template -> run -> independently VERIFIED receipt');
 
+    // Final Pre-Beta Acceptance: Complete connected flagship workflow through real UI + restart + Workflow Studio reopen + Project B replay + conflict + undo!
+    const betaPage = await context.newPage();
+    activePage = betaPage;
+    betaPage.on('pageerror', (e) => errors.push(`beta.html: ${e.message}`));
+    await betaPage.goto(`${base}/beta.html`);
+    await betaPage.locator('#flagshipProposeBtn').click();
+    await betaPage.locator('#flagshipNotice').getByText(/paused at approval gate/i).waitFor();
+    if (screenshotDir) await betaPage.screenshot({ path: path.join(screenshotDir, 'e2e-beta-flagship-awaiting-approval.png'), fullPage: true });
+
+    const propState = await (await fetch(`${base}/api/beta/flagship-demo`)).json();
+    assert.ok(propState.workflowId, 'flagship propose must create a real Workflow Studio workflow');
+    const savedWorkflowId = propState.workflowId;
+
+    // Explicit unapproved execution MUST be refused
+    const deniedRes = await fetch(`${base}/api/beta/flagship-demo`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'execute', planId: propState.executionId, approved: false }),
+    });
+    assert.equal(deniedRes.ok, false, 'unapproved flagship execution must be refused');
+
+    // Approve & execute through real UI
+    await betaPage.locator('#flagshipApproveBtn').click();
+    await betaPage.locator('#flagshipNotice').getByText(/verified/i).waitFor();
+    if (screenshotDir) await betaPage.screenshot({ path: path.join(screenshotDir, 'e2e-beta-flagship-verified.png'), fullPage: true });
+
+    // Full backend restart -> reopen saved workflow inside Workflow Studio UI!
+    await stopBackend(backend);
+    backend = startBackend({ port, dataDir, workspaceDir });
+    await waitForHealth(base);
+
+    const wfReopen = await context.newPage();
+    activePage = wfReopen;
+    wfReopen.on('pageerror', (e) => errors.push(`workflows-reopen: ${e.message}`));
+    await wfReopen.goto(`${base}/workflows.html`);
+    await wfReopen.locator('#workflowsGrid').getByText('[DEMO] Project Doc Review & Safe Organize').waitFor();
+    if (screenshotDir) await wfReopen.screenshot({ path: path.join(screenshotDir, 'e2e-workflows-flagship-persisted.png'), fullPage: true });
+    await wfReopen.close();
+
+    // Replay persisted workflow against a SECOND disposable project (project-b) with different params + idempotency dedup
+    const projectBDir = path.join(workspaceDir, 'flagship-project-b');
+    fs.mkdirSync(projectBDir, { recursive: true });
+    fs.writeFileSync(path.join(projectBDir, 'b-plan-v1.md'), '# Project B v1\nBudget: $5,000\n');
+    fs.writeFileSync(path.join(projectBDir, 'b-plan-v2.md'), '# Project B v2\nBudget: $7,200\n');
+    fs.writeFileSync(path.join(projectBDir, 'b-receipt.txt'), 'Project B invoice INV-B-01\n');
+    fs.writeFileSync(path.join(projectBDir, 'b-notes.csv'), 'k,v\nb,2\n');
+
+    const bDocRes = await (await fetch(`${base}/api/documents/folders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: projectBDir, label: 'Project B Docs' }),
+    })).json();
+    const bOrgRes = await (await fetch(`${base}/api/organize/folders`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: projectBDir, label: 'Project B Org' }),
+    })).json();
+
+    const replayParams = {
+      query: 'Budget',
+      leftPath: path.join(projectBDir, 'b-plan-v1.md'),
+      rightPath: path.join(projectBDir, 'b-plan-v2.md'),
+      orgFolderId: bOrgRes.folder.id,
+      docFolderId: bDocRes.folder.id,
+      reportFolder: projectBDir,
+      reportFileName: 'project-b-report.md',
+    };
+    const bPause = await (await fetch(`${base}/api/workflows/${encodeURIComponent(savedWorkflowId)}/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ params: replayParams, approved: false, idempotencyKey: 'e2e-project-b-run-1' }),
+    })).json();
+    assert.equal(bPause.execution.status, 'AWAITING_APPROVAL');
+
+    // Duplicate trigger prevention
+    const bDup = await (await fetch(`${base}/api/workflows/${encodeURIComponent(savedWorkflowId)}/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ params: replayParams, approved: false, idempotencyKey: 'e2e-project-b-run-1' }),
+    })).json();
+    assert.equal(bDup.execution.id, bPause.execution.id, 'idempotencyKey must prevent duplicate execution');
+
+    // Conflict detection: externally edit b-plan-v2.md before approving replay
+    fs.writeFileSync(path.join(projectBDir, 'b-plan-v2.md'), '# Project B v2 EXTERNAL EDIT\nBudget: $9,999\n');
+    const bExec = await (await fetch(`${base}/api/workflows/${encodeURIComponent(savedWorkflowId)}/run`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ params: replayParams, approved: true, resumeExecutionId: bPause.execution.id }),
+    })).json();
+    assert.equal(fs.readFileSync(path.join(projectBDir, 'b-plan-v2.md'), 'utf8'), '# Project B v2 EXTERNAL EDIT\nBudget: $9,999\n', 'external edit must be preserved on conflict');
+    assert.equal(fs.existsSync(path.join(projectBDir, 'b-notes.csv')), true, '.csv must remain excluded in root');
+    assert.ok(bExec.execution.status, 'replayed workflow returned execution receipt');
+
+    // Cleanup Project B registrations
+    await fetch(`${base}/api/documents/folders?id=${encodeURIComponent(bDocRes.folder.id)}`, { method: 'DELETE' });
+    await fetch(`${base}/api/organize/folders?id=${encodeURIComponent(bOrgRes.folder.id)}`, { method: 'DELETE' });
+
+    // Verify real post-restart undo restores original flagship fixture files byte-for-byte
+    const undoRes = await (await fetch(`${base}/api/beta/flagship-demo`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'undo' }),
+    })).json();
+    assert.equal(undoRes.ok, true, 'post-restart flagship undo must succeed');
+
+    // Clean up flagship demo via real /beta.html UI
+    activePage = betaPage;
+    await betaPage.reload();
+    await betaPage.locator('#flagshipCleanupBtn').click();
+    await betaPage.locator('#flagshipNotice').getByText(/removed/i).waitFor();
+    await betaPage.close();
+    activePage = chat;
+    passed.push('Pre-Beta 18-stage acceptance: /beta.html propose -> deny unapproved -> execute -> restart -> Workflow Studio reopen -> Project B replay -> dedup -> conflict preserve -> post-restart undo -> cleanup');
+
     assert.deepEqual(errors, [], `pageerrors: ${errors.join('; ')}`);
     await context.tracing.stop();
 

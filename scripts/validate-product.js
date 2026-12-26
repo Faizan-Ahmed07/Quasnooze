@@ -290,7 +290,7 @@ const categories = [
   { id: "memory", label: "Memory management & persistence", mandatory: true, status: apiDomainRes.ok ? "PASS" : "FAIL", summary: "Create, edit, delete, and atomic JSON persistence verified." },
   { id: "tasks", label: "Task management & persistence", mandatory: true, status: apiDomainRes.ok ? "PASS" : "FAIL", summary: "Create, toggle, edit, delete, and persistence verified." },
   { id: "reminders", label: "Reminder management & scheduling", mandatory: true, status: apiDomainRes.ok ? "PASS" : "FAIL", summary: "Create, edit, cancel, scheduler fire, and persistence verified." },
-  { id: "flagship_workflows", label: "Flagship workflows (5A/5B/5C)", mandatory: true, status: "PARTIAL", summary: "Core undo/journal & tools exist; end-to-end consumer workflows scheduled for Phase 5A/5B/5C." },
+  { id: "flagship_workflows", label: "Flagship workflows (5A/5B/5C & Phase 10)", mandatory: true, status: "PARTIAL", summary: "Document intelligence, reversible organizer, Workflow Studio & production-integrated flagship demo are implemented and automated-verified; physical Windows & live-model acceptance pending." },
   { id: "accessibility", label: "Keyboard & dialog accessibility", mandatory: true, status: a11yStatus, summary: a11ySummary },
   { id: "recovery", label: "Crash/restart, upgrade & repair recovery", mandatory: true, status: (() => {
     const c = instReport?.classifications;
@@ -309,7 +309,7 @@ const categories = [
     if (instEvidence.provided && !instEvidence.valid) return `REJECTED: ${instEvidence.reason}`;
     return "Atomic writes, durable file journal, and restart recovery implemented; historical binary upgrade PENDING (no prior 0.9.0 release tag exists).";
   })() },
-  { id: "user_testing", label: "Independent user acceptance testing", mandatory: true, status: "NOT_RUN", summary: "Pending independent Windows laptop users (Phase 8)." },
+  { id: "user_testing", label: "Independent user acceptance testing", mandatory: true, status: "NOT_RUN", summary: "Pending 5–10 independent Windows laptop beta users." },
 ];
 
 // Deterministic maturity classification (never permits missing mandatory evidence to claim PRODUCTION_READY)

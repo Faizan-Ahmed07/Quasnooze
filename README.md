@@ -143,7 +143,7 @@ Every number below ships with its sample size, its method, and a one-command rep
 | Actions verified by independent read-back | ✅ `verified / contradicted / unverified` | ❌ | ❌ | ❌ |
 | Voice interface | ◐ Windows native + browser analysis | ✅ | ❌ text-first | ❌ |
 | Chat channels (Telegram/Discord/Slack/Matrix/WhatsApp) | ✅ | ❌ | ✅ | ❌ |
-| Everyday tools (files, shell, reminders, tasks, docs) | ✅ 24 built-in + MCP | ◐ closed ecosystem | ✅ | ❌ chat only |
+| Everyday tools (files, shell, reminders, tasks, docs) | ✅ 39 built-in + MCP | ◐ closed ecosystem | ✅ | ❌ chat only |
 | Runtime dependencies to audit | **0** | n/a (hosted) | hundreds (typical) | varies |
 | License | MIT | proprietary | varies | varies |
 
