@@ -8,6 +8,7 @@ import {
   validateOnboardingPatch,
   detectVoiceProviders,
   collectSystemDiagnostics,
+  probeOllama,
 } from "./onboarding.js";
 import { createDocumentLibrary } from "./document-library.js";
 import { createFileOrganizer } from "./file-organizer.js";
@@ -37,7 +38,7 @@ import { brain, modelCommand } from "./brain.js";
 import { runAgent, answerApproval, pendingApprovals, pendingApprovalsFor, answerApprovalFor } from "./agent.js";
 import {
   ensureData, loadMemory, saveMemory, remember, forget, correctMemory,
-  listSessions, loadSession, deleteSession, loadTasks, saveTask, deleteTask,
+  listSessions, loadSession, deleteSession, loadTasks, saveTask, updateTask, deleteTask,
   loadReminders, pendingReminders, addReminder, updateReminder, removeReminder,
   loadVoiceCalibration, saveVoiceCalibration,
   loadOnboardingState, saveOnboardingState,
@@ -54,7 +55,7 @@ const docLibrary = createDocumentLibrary({
 const fileOrganizer = createFileOrganizer({
   loadState: loadOrganizeState,
   saveState: saveOrganizeState,
-  onFilesystemChange: async () => docLibrary.reindex({ force: true }),
+  onFilesystemChange: async () => docLibrary.reindex({ force: false }),
 });
 
 const workflowStudio = createWorkflowEngine({
@@ -1332,17 +1333,24 @@ async function handleApi(req, res, url) {
         return json(res, 400, { error: "Send a JSON task object." });
       }
       if (body.id) {
-        const existing = loadTasks().find((t) => t.id === String(body.id));
-        if (!existing) return json(res, 404, { error: "Task not found." });
-        const next = { ...existing };
-        if (typeof body.done === "boolean") next.done = body.done;
-        if (typeof body.title === "string") {
-          const title = body.title.trim();
-          if (!title || title.length > 300) return json(res, 400, { error: "Task title must be 1–300 characters." });
-          next.title = title;
-        }
-        next.updatedAt = new Date().toISOString();
-        return json(res, 200, saveTask(next));
+        let validationError = null;
+        const updated = updateTask(body.id, (existing) => {
+          const next = { ...existing };
+          if (typeof body.done === "boolean") next.done = body.done;
+          if (typeof body.title === "string") {
+            const title = body.title.trim();
+            if (!title || title.length > 300) {
+              validationError = "Task title must be 1–300 characters.";
+              return null;
+            }
+            next.title = title;
+          }
+          next.updatedAt = new Date().toISOString();
+          return next;
+        });
+        if (validationError) return json(res, 400, { error: validationError });
+        if (!updated) return json(res, 404, { error: "Task not found." });
+        return json(res, 200, updated);
       }
       const title = typeof body.title === "string" ? body.title.trim() : "";
       if (!title || title.length > 300) return json(res, 400, { error: "Task title must be 1–300 characters." });
@@ -1518,12 +1526,8 @@ async function handleApi(req, res, url) {
       const body = await readBody(req, 4_000);
       try {
         if (body?.action === "propose") {
-          const diag = await collectSystemDiagnostics({
-            config,
-            calibration: loadVoiceCalibration(),
-            rootDir: ROOT,
-          });
-          const state = await betaFlagship.propose({ ollamaReachable: diag.ollama?.reachable === true });
+          const ollama = await probeOllama(config.llm?.ollamaUrl || config.ollamaUrl || "http://127.0.0.1:11434");
+          const state = await betaFlagship.propose({ ollamaReachable: ollama?.reachable === true });
           return json(res, 200, state);
         }
         if (body?.action === "execute") {

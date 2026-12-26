@@ -713,7 +713,7 @@ export function createDocumentLibrary({ loadState, saveState }) {
    * Freshness-verified document preview.
    * Never silently returns stale or deleted file content.
    */
-  async function preview({ path: targetPath, start = 1, end = 60 }) {
+  async function preview({ path: targetPath, start = 1, end = 60, recordRecent: shouldRecordRecent = true }) {
     const state = getState();
     const folder = isPathAllowed(targetPath, state.folders);
     if (!folder) throw new Error("Access denied: file is outside approved document folders.");
@@ -744,7 +744,7 @@ export function createDocumentLibrary({ loadState, saveState }) {
       const lines = (extracted.text || "").split(/\r?\n/);
       const s = Math.max(1, Math.min(lines.length || 1, Number(start) || 1));
       const e = Math.max(s, Math.min(lines.length || 1, Number(end) || (s + 59)));
-      if (indexed) recordRecent(indexed);
+      if (indexed && shouldRecordRecent) recordRecent(indexed);
       return {
         deleted: false,
         stale,
@@ -770,8 +770,8 @@ export function createDocumentLibrary({ loadState, saveState }) {
    * Compare two approved documents line-by-line (version diff).
    */
   async function compare({ leftPath, rightPath }) {
-    const left = await preview({ path: leftPath, start: 1, end: 500 });
-    const right = await preview({ path: rightPath, start: 1, end: 500 });
+    const left = await preview({ path: leftPath, start: 1, end: 500, recordRecent: false });
+    const right = await preview({ path: rightPath, start: 1, end: 500, recordRecent: false });
     if (left.deleted || right.deleted) throw new Error("One or both files were deleted and cannot be compared.");
     const lLines = left.content.split(/\r?\n/);
     const rLines = right.content.split(/\r?\n/);

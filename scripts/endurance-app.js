@@ -1,26 +1,31 @@
 #!/usr/bin/env node
 /**
- * scripts/endurance-app.js — Final Pre-Beta Application Endurance Harness (v4).
+ * scripts/endurance-app.js — Phase 11 Application Endurance Harness (v5).
  *
  * Strictly validates --duration=<value> (rejects missing, empty, zero, or invalid
  * values; never falls back silently to a shorter duration) and enforces that
  * actual elapsed wall-clock time is >= 100% of the requested duration.
  *
+ * Supports two independently selectable run modes:
+ *   --mode=recovery       (default) controlled mid-run backend restart & persistence check
+ *   --mode=uninterrupted  continuous run without restart for long-running memory stability
+ *
+ * Supports explicit browser acceptance policy:
+ *   --require-browser     fails if real Chromium cannot connect or completes 0 visits
+ *   --backend-only        explicitly labeled backend-only mode when Chromium is absent
+ *
  * Cleanly separates measurements across:
  *   - backend            (actual Quasnooze backend subprocess via /api/beta/runtime-stats;
- *                         cross-platform Windows + Linux, NO /proc dependency; reports
- *                         rssMb, heapUsedMb, heapTotalMb, externalMb, arrayBuffersMb)
+ *                         reports rssMb, heapUsedMb, heapTotalMb, externalMb, arrayBuffersMb,
+ *                         eventLoopP50Ms, eventLoopP99Ms, activeHandles, activeRequests, pendingApprovals)
  *   - driver             (this Node test-runner process)
- *   - browser            (real Chromium JS heap + navigation latency when Playwright is present, else NOT_MEASURED)
+ *   - browser            (real Chromium JS heap + navigation latency when connected, else NOT_MEASURED)
  *   - windowsCompanion   (explicitly NOT_MEASURED unless connected)
  *   - ollamaModelServer  (explicitly NOT_MEASURED unless live Ollama reachable)
- *
- * Also records per-operation latency breakdowns (count, medianMs, p95Ms, maxMs)
- * so latency spikes are attributable to the exact responsible operation.
  */
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtempSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, existsSync, openSync, fstatSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -70,6 +75,36 @@ export function getDurationArg(argv = process.argv.slice(2)) {
   throw new Error("Missing required --duration=<value> argument (e.g. --duration=5m, --duration=30m, --duration=2h).");
 }
 
+export function parseModeArg(argv = process.argv.slice(2)) {
+  let raw = "recovery";
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = String(argv[i] ?? "");
+    if (a === "--mode") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("--")) {
+        throw new Error("Missing value after --mode. Use --mode=recovery or --mode=uninterrupted.");
+      }
+      raw = next;
+    } else if (a.startsWith("--mode=")) {
+      raw = a.slice("--mode=".length);
+    }
+  }
+  const mode = String(raw).trim().toLowerCase();
+  if (mode !== "recovery" && mode !== "uninterrupted") {
+    throw new Error(`Invalid --mode="${raw}". Use "recovery" or "uninterrupted".`);
+  }
+  return mode;
+}
+
+export function parseBrowserPolicy(argv = process.argv.slice(2)) {
+  const requireBrowser = argv.includes("--require-browser");
+  const backendOnly = argv.includes("--backend-only");
+  if (requireBrowser && backendOnly) {
+    throw new Error("Cannot pass both --require-browser and --backend-only.");
+  }
+  return backendOnly ? "backend_only" : (requireBrowser ? "required" : "optional");
+}
+
 export function checkDurationCompliance(actualWallClockMs, targetMs) {
   const minRequiredMs = targetMs;
   const ok = actualWallClockMs >= minRequiredMs;
@@ -82,6 +117,100 @@ export function checkDurationCompliance(actualWallClockMs, targetMs) {
     reason: ok
       ? "Actual elapsed time met or exceeded requested duration."
       : `Actual elapsed time (${actualWallClockMs} ms) fell short of requested duration (${targetMs} ms).`,
+  };
+}
+
+export function computeWindowSummary(snapshots) {
+  const numeric = snapshots.filter((s) => s?.backend && typeof s.backend === "object" && typeof s.backend.rssMb === "number");
+  if (!numeric.length) {
+    return {
+      warmupExcludedCount: 0,
+      steadyStateCount: 0,
+      early: null,
+      middle: null,
+      final: null,
+      note: "A positive slope alone does not establish a leak, nor does a negative slope prove stability.",
+    };
+  }
+  const warmupCount = numeric.length >= 6 ? Math.max(1, Math.floor(numeric.length * 0.15)) : 0;
+  const steady = numeric.slice(warmupCount);
+  const avg = (arr, fn) => {
+    const vals = arr.map(fn).filter((v) => typeof v === "number" && Number.isFinite(v));
+    if (!vals.length) return null;
+    return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 100) / 100;
+  };
+  const summarizeSlice = (arr) => arr.length ? {
+    samples: arr.length,
+    elapsedRangeSec: [arr[0].elapsedSec, arr[arr.length - 1].elapsedSec],
+    rssMbAvg: avg(arr, (s) => s.backend.rssMb),
+    heapUsedMbAvg: avg(arr, (s) => s.backend.heapUsedMb),
+    heapTotalMbAvg: avg(arr, (s) => s.backend.heapTotalMb),
+    externalMbAvg: avg(arr, (s) => s.backend.externalMb),
+    arrayBuffersMbAvg: avg(arr, (s) => s.backend.arrayBuffersMb),
+    activeHandlesAvg: avg(arr, (s) => s.backend.activeHandles),
+    eventLoopP99MsAvg: avg(arr, (s) => s.backend.eventLoopP99Ms),
+    tempStorageBytesAvg: avg(arr, (s) => s.tempStorageBytes),
+  } : null;
+
+  const third = Math.max(1, Math.floor(steady.length / 3));
+  return {
+    warmupExcludedCount: warmupCount,
+    steadyStateCount: steady.length,
+    early: summarizeSlice(steady.slice(0, third)),
+    middle: summarizeSlice(steady.slice(third, third * 2)),
+    final: summarizeSlice(steady.slice(third * 2)),
+    note: "A positive slope alone does not establish a leak, nor does a negative slope prove stability.",
+  };
+}
+
+export function evaluateAcceptance({
+  mode = "recovery",
+  browserPolicy = "required",
+  browserMode = "NOT_MEASURED",
+  browserPageVisits = 0,
+  durationCompliance = { ok: false },
+  cyclesCompleted = 0,
+  errors = 0,
+  persistenceVerified = false,
+  restartVerified = false,
+  demoMetricsIsolated = false,
+  outstandingOperations = { activeRequests: null, pendingApprovals: null },
+  finalBackendStats = null,
+} = {}) {
+  const browserOk = browserPolicy === "required"
+    ? (browserMode === "chromium_connected" && browserPageVisits > 0)
+    : true;
+  const restartOk = mode === "recovery" ? restartVerified === true : true;
+  const outstandingOk = outstandingOperations?.activeRequests === 0 && outstandingOperations?.pendingApprovals === 0;
+  const requiredTelemetryKeys = [
+    "rssMb",
+    "heapUsedMb",
+    "heapTotalMb",
+    "externalMb",
+    "arrayBuffersMb",
+    "eventLoopP50Ms",
+    "eventLoopP99Ms",
+    "activeHandles",
+    "activeRequests",
+    "pendingApprovals",
+  ];
+  const telemetryComplete = Boolean(finalBackendStats) && requiredTelemetryKeys.every((k) => typeof finalBackendStats[k] === "number" && Number.isFinite(finalBackendStats[k]));
+  const checks = {
+    durationCompliant: durationCompliance?.ok === true,
+    zeroUnexpectedErrors: errors === 0,
+    nonzeroWorkload: cyclesCompleted > 0,
+    browserCoverage: browserOk,
+    persistenceVerified: persistenceVerified === true,
+    restartRecovery: restartOk,
+    demoMetricsIsolated: demoMetricsIsolated === true,
+    noOutstandingOperations: outstandingOk,
+    telemetryComplete,
+  };
+  const failedChecks = Object.entries(checks).filter(([, ok]) => !ok).map(([k]) => k);
+  return {
+    status: failedChecks.length === 0 ? "pass" : "fail",
+    checks,
+    failedChecks,
   };
 }
 
@@ -129,11 +258,61 @@ function dirSizeBytes(dir) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) total += dirSizeBytes(full);
       else {
-        try { total += readFileSync(full).length; } catch {}
+        try { total += statSync(full).size; } catch {}
       }
     }
   } catch {}
   return total;
+}
+
+const TRACKED_STORE_FILES = [
+  "workflows.json",
+  "file-organize.json",
+  "file-journal.json",
+  "documents-library.json",
+  "tasks.json",
+  "reminders.json",
+];
+
+function collectPerStoreMetrics(dataDir) {
+  const out = {};
+  for (const name of TRACKED_STORE_FILES) {
+    const full = join(dataDir, name);
+    let fd = null;
+    try {
+      fd = openSync(full, "r");
+      const st = fstatSync(fd);
+      let records = null;
+      if (st.isFile() && st.size <= 5 * 1024 * 1024) {
+        try {
+          const parsed = JSON.parse(readFileSync(fd, "utf8"));
+          if (Array.isArray(parsed)) records = parsed.length;
+          else if (parsed && typeof parsed === "object") {
+            if (Array.isArray(parsed.executions) || Array.isArray(parsed.workflows)) {
+              records = {
+                workflows: Array.isArray(parsed.workflows) ? parsed.workflows.length : 0,
+                executions: Array.isArray(parsed.executions) ? parsed.executions.length : 0,
+                triggerRecords: parsed.triggerRecords && typeof parsed.triggerRecords === "object" ? Object.keys(parsed.triggerRecords).length : 0,
+              };
+            } else if (Array.isArray(parsed.batches) || Array.isArray(parsed.folders)) {
+              records = {
+                folders: Array.isArray(parsed.folders) ? parsed.folders.length : 0,
+                batches: Array.isArray(parsed.batches) ? parsed.batches.length : 0,
+              };
+            }
+          }
+        } catch {}
+      }
+      out[name] = { bytes: st.size, records };
+    } catch {
+      out[name] = { bytes: 0, records: 0 };
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
+    }
+  }
+  return out;
 }
 
 function sleep(ms) {
@@ -227,10 +406,13 @@ async function tryLoadPlaywright() {
 }
 
 async function main() {
-  const durationLabel = getDurationArg();
+  const argv = process.argv.slice(2);
+  const durationLabel = getDurationArg(argv);
+  const mode = parseModeArg(argv);
+  const browserPolicy = parseBrowserPolicy(argv);
   const targetMs = parseDurationMs(durationLabel);
   const classification = targetMs >= 2 * 3_600_000
-    ? "RELEASE_CANDIDATE_ENDURANCE"
+    ? (mode === "uninterrupted" ? "RELEASE_CANDIDATE_UNINTERRUPTED_2H_PLUS" : "RELEASE_CANDIDATE_ENDURANCE")
     : targetMs >= 30 * 60_000
       ? "EXTENDED_ENDURANCE_30M_PLUS"
       : targetMs >= 5 * 60_000
@@ -278,16 +460,20 @@ async function main() {
   };
 
   let errors = 0;
+  let operationsCompleted = 0;
+  let operationsCancelled = 0;
+  let operationsFailed = 0;
   let approvalCancellations = 0;
   let approvalRejectionsVerified = 0;
   let searchAborts = 0;
   let remindersExercised = 0;
   let docsIndexedCycles = 0;
   let organizePreviews = 0;
+  let persistenceVerified = false;
   let restartVerified = false;
   let demoMetricsIsolated = true;
   let cycles = 0;
-  let browserMode = "NOT_MEASURED";
+  let browserMode = browserPolicy === "backend_only" ? "BACKEND_ONLY_EXPLICIT" : "NOT_MEASURED";
   let browser = null;
   let browserPageVisits = 0;
   let backend = null;
@@ -295,17 +481,25 @@ async function main() {
   try {
     backend = await spawnBackend(dataDir, workspaceDir, port);
 
-    const chromium = await tryLoadPlaywright();
-    if (chromium) {
-      try {
-        browser = await chromium.launch({
-          headless: true,
-          ...(process.env.QUASNOOZE_CHROMIUM_EXECUTABLE ? { executablePath: process.env.QUASNOOZE_CHROMIUM_EXECUTABLE } : {}),
-          args: ["--no-sandbox", "--disable-dev-shm-usage"],
-        });
-        browserMode = "chromium_connected";
-      } catch {
-        browser = null;
+    if (browserPolicy !== "backend_only") {
+      const chromium = await tryLoadPlaywright();
+      if (chromium) {
+        try {
+          browser = await chromium.launch({
+            headless: true,
+            ...(process.env.QUASNOOZE_CHROMIUM_EXECUTABLE ? { executablePath: process.env.QUASNOOZE_CHROMIUM_EXECUTABLE } : {}),
+            args: ["--no-sandbox", "--disable-dev-shm-usage"],
+          });
+          browserMode = "chromium_connected";
+        } catch {
+          browser = null;
+          browserMode = "CHROMIUM_LAUNCH_FAILED";
+        }
+      } else {
+        browserMode = "PLAYWRIGHT_UNAVAILABLE";
+      }
+      if (browserPolicy === "required" && browserMode !== "chromium_connected") {
+        throw new Error(`Browser-required mode failed: ${browserMode}`);
       }
     }
 
@@ -510,8 +704,8 @@ async function main() {
           });
         }
 
-        // 9. Mid-run REAL backend process restart & persistence verification
-        if (!didMidRestart && performance.now() >= restartAt) {
+        // 9. Mid-run REAL backend process restart & persistence verification (recovery mode only)
+        if (mode === "recovery" && !didMidRestart && performance.now() >= restartAt) {
           didMidRestart = true;
           await recordOp("restart", async () => {
             await stopBackend(backend.child);
@@ -526,6 +720,7 @@ async function main() {
         const dt = performance.now() - c0;
         allLatenciesMs.push(dt);
         windowLatencies.push(dt);
+        operationsCompleted += 1;
 
         const now = performance.now();
         if (now >= nextSnapshotAt) {
@@ -549,18 +744,28 @@ async function main() {
             windowLatencyMedianMs: pct(windowLatencies, 50),
             windowLatencyP95Ms: pct(windowLatencies, 95),
             tempStorageBytes: dirSizeBytes(dataDir),
+            stores: collectPerStoreMetrics(dataDir),
           });
           windowLatencies = [];
           nextSnapshotAt = now + snapshotIntervalMs;
         }
       } catch (err) {
         errors += 1;
+        operationsFailed += 1;
         console.error(`[endurance] cycle ${cycles} error:`, err.message);
       }
 
       await sleep(Math.min(500, Math.max(50, Math.floor(targetMs / 40))));
     }
 
+    // Final persistence verification in BOTH recovery and uninterrupted modes.
+    const finalTasksRes = await fetch(`${backend.origin}/api/tasks`).catch(() => null);
+    if (finalTasksRes?.ok) {
+      const finalTasks = await finalTasksRes.json().catch(() => null);
+      persistenceVerified = Array.isArray(finalTasks) && finalTasks.some((t) => t.id === sentinelId);
+    }
+
+    operationsCancelled = approvalCancellations + searchAborts;
     const finalBackendStatsRes = await fetch(`${backend.origin}/api/beta/runtime-stats`).catch(() => null);
     const finalBackendStats = finalBackendStatsRes?.ok ? await finalBackendStatsRes.json() : null;
 
@@ -571,16 +776,41 @@ async function main() {
     );
 
     const finalPid = finalBackendStats?.pid ?? null;
-    const postRestartSnapshots = finalPid !== null
+    const scopedSnapshots = mode === "recovery" && finalPid !== null
       ? snapshots.filter((s) => s.backend?.pid === finalPid)
       : snapshots;
-    const rssSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.rssMb);
-    const heapSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.heapUsedMb);
-    const extSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.externalMb);
+    const warmupExcluded = scopedSnapshots.length >= 6 ? Math.max(1, Math.floor(scopedSnapshots.length * 0.15)) : 0;
+    const steadySnapshots = scopedSnapshots.slice(warmupExcluded);
+    const rssSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.rssMb);
+    const heapSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.heapUsedMb);
+    const heapTotalSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.heapTotalMb);
+    const extSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.externalMb);
+    const arrayBuffersSlopeSamePid = linearSlopePerMin(steadySnapshots, (s) => s.backend?.arrayBuffersMb);
+    const windowSummary = computeWindowSummary(scopedSnapshots);
+    const outstandingOperations = {
+      activeRequests: finalBackendStats?.activeRequests ?? null,
+      pendingApprovals: finalBackendStats?.pendingApprovals ?? null,
+    };
+    const acceptance = evaluateAcceptance({
+      mode,
+      browserPolicy,
+      browserMode,
+      browserPageVisits,
+      durationCompliance,
+      cyclesCompleted: cycles,
+      errors,
+      persistenceVerified,
+      restartVerified,
+      demoMetricsIsolated,
+      outstandingOperations,
+      finalBackendStats,
+    });
 
     const report = {
-      schemaVersion: 4,
+      schemaVersion: 5,
       classification,
+      mode,
+      browserPolicy,
       platform: process.platform,
       requestedDuration: durationLabel,
       actualWallClockMs: elapsedMs,
@@ -596,6 +826,11 @@ async function main() {
         ollamaModelServer: "NOT_MEASURED",
       },
       cyclesCompleted: cycles,
+      operations: {
+        completed: operationsCompleted,
+        cancelled: operationsCancelled,
+        failed: operationsFailed,
+      },
       errors,
       pathwaysExercised: {
         remindersExercised,
@@ -608,11 +843,9 @@ async function main() {
         approvalGatedWorkflowsCancelled: approvalCancellations,
         documentSearchAborts: searchAborts,
       },
-      outstandingOperations: {
-        activeRequests: finalBackendStats?.activeRequests ?? null,
-        pendingApprovals: finalBackendStats?.pendingApprovals ?? null,
-      },
-      restartVerified,
+      outstandingOperations,
+      persistenceVerified,
+      restartVerified: mode === "recovery" ? restartVerified : "NOT_APPLICABLE_UNINTERRUPTED_MODE",
       demoMetricsIsolated,
       latencyMs: {
         overallMedian: pct(allLatenciesMs, 50),
@@ -623,10 +856,15 @@ async function main() {
       operationLatencyMs,
       backendRssSlopeMbPerMin: rssSlopeSamePid,
       backendHeapSlopeMbPerMin: heapSlopeSamePid,
+      backendHeapTotalSlopeMbPerMin: heapTotalSlopeSamePid,
       backendExternalSlopeMbPerMin: extSlopeSamePid,
-      slopeScope: finalPid !== null ? `post_restart_pid_${finalPid}` : "all_snapshots",
+      backendArrayBuffersSlopeMbPerMin: arrayBuffersSlopeSamePid,
+      slopeScope: mode === "recovery" && finalPid !== null ? `steady_state_post_restart_pid_${finalPid}` : "steady_state_all_snapshots",
+      windowSummary,
+      finalStores: collectPerStoreMetrics(dataDir),
+      acceptance,
       snapshots,
-      status: errors === 0 && restartVerified && demoMetricsIsolated && durationCompliance.ok ? "pass" : "fail",
+      status: acceptance.status,
     };
 
     const outDir = resolve("reports");
