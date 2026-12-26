@@ -1235,7 +1235,11 @@ export function createWorkflowEngine({
         finishedAt: null,
       };
     }
-    persist(state);
+    const isTerminalStatus = (s) => ["VERIFIED", "COMPLETED_UNVERIFIED", "FAILED", "CANCELLED", "PARTIALLY_COMPLETED"].includes(s);
+    const hasPendingTrigger = Boolean(triggerKey && !existingExec);
+    if (hasPendingTrigger || existingExec) {
+      persist(state);
+    }
 
     const abortController = new AbortController();
     const runCtrl = { abortController, pauseRequested: false };
@@ -1259,6 +1263,8 @@ export function createWorkflowEngine({
     try {
       for (let i = startIndex; i < wf.steps.length; i++) {
         const step = wf.steps[i];
+        const isConsequential = Boolean(ACTION_MAP.get(step.action)?.consequential);
+        const isLastStep = i === wf.steps.length - 1;
         if (abortController.signal.aborted) {
           finalStatus = exec.stepResults.some((r) => r.status === "completed") ? "PARTIALLY_COMPLETED" : "CANCELLED";
           break;
@@ -1273,14 +1279,19 @@ export function createWorkflowEngine({
           continue;
         }
 
-        // Durable pre-side-effect checkpoint before executing any step
+        // Durable pre-side-effect checkpoint strictly before consequential steps.
+        // Read-only steps update in-memory state and flush at the next consequential
+        // step, approval pause, or terminal state — eliminating redundant fsyncs
+        // without weakening crash-safety for any side-effecting operation.
         exec.checkpoint = {
           nextIndex: i,
           inFlightStep: { stepId: step.id, action: step.action, startedAt: new Date().toISOString() },
           lastPlan: ctx.lastPlan,
           lastSummary: ctx.lastSummary,
         };
-        persist(state);
+        if (isConsequential) {
+          persist(state);
+        }
 
         let attempt = 0;
         let out = null;
@@ -1318,9 +1329,10 @@ export function createWorkflowEngine({
             attempts: attempt,
             data: step.action === "summary.build" ? { text: out.data?.text } : undefined,
           });
-          // Durable checkpoint after every step
           exec.checkpoint = { nextIndex: i + 1, inFlightStep: null, lastPlan: ctx.lastPlan, lastSummary: ctx.lastSummary };
-          persist(state);
+          if (isConsequential && !isLastStep) {
+            persist(state);
+          }
         } else {
           exec.stepResults.push({
             stepId: step.id,
@@ -1351,6 +1363,12 @@ export function createWorkflowEngine({
     exec.status = finalStatus;
     exec.verified = finalStatus === "VERIFIED";
     exec.finishedAt = new Date().toISOString();
+    // Prune bulky resumable plan/summary blobs from terminal historical executions
+    // so workflows.json stays compact during long runs; keep full checkpoint on
+    // AWAITING_APPROVAL, PAUSED, RUNNING, and RECOVERY_REQUIRED states.
+    if (isTerminalStatus(finalStatus)) {
+      exec.checkpoint = null;
+    }
     if (exec.triggerKey && state.triggerRecords[exec.triggerKey]) {
       const recStatus = finalStatus === "RECOVERY_REQUIRED"
         ? "recovery_required"

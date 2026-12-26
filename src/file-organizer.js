@@ -22,7 +22,7 @@ import { pipeline } from "node:stream/promises";
 import { SKIP_DIRS } from "./scan.js";
 import { isProtectedPath, isSensitiveEnvFile, isWithin } from "./path-containment.js";
 import { versionFamilyOf } from "./document-library.js";
-import { appendFileJournal, loadFileJournal, updateFileJournalEntry } from "./store.js";
+import { appendFileJournal, loadFileJournal, updateFileJournalEntry, updateFileJournalEntries } from "./store.js";
 
 export const ORGANIZE_LIMITS = Object.freeze({
   maxFolders: 16,
@@ -482,7 +482,7 @@ export function createFileOrganizer({
   loadState = () => null,
   saveState = (s) => s,
   onFilesystemChange = null,
-  journalApi = { loadFileJournal, appendFileJournal, updateFileJournalEntry },
+  journalApi = { loadFileJournal, appendFileJournal, updateFileJournalEntry, updateFileJournalEntries },
   home = homedir(),
   fsOps = null,
 } = {}) {
@@ -554,6 +554,43 @@ export function createFileOrganizer({
     return entry;
   }
 
+  function approveFolders(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const state = getState();
+    const results = [];
+    let dirty = false;
+    for (const item of entries) {
+      const trimmed = String(item?.path || "").trim();
+      if (!trimmed) throw new Error("Folder path is required.");
+      if (!existsSync(trimmed)) throw new Error("Folder does not exist.");
+      const lstat = lstatSync(trimmed);
+      if (lstat.isSymbolicLink()) throw new Error("Symbolic links cannot be approved as organization roots.");
+      if (!statSync(trimmed).isDirectory()) throw new Error("Selected path is not a directory.");
+      const canonical = realpathSync(trimmed);
+      const blockedReason = isSystemOrForbiddenFolder(canonical, { home });
+      if (blockedReason) throw new Error(blockedReason);
+      const existing = state.folders.find((f) => resolve(f.path) === resolve(canonical));
+      if (existing) {
+        results.push(existing);
+        continue;
+      }
+      if (state.folders.length >= ORGANIZE_LIMITS.maxFolders) {
+        throw new Error(`Maximum ${ORGANIZE_LIMITS.maxFolders} approved folders reached.`);
+      }
+      const entry = {
+        id: `org-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+        path: canonical,
+        label: String(item?.label || basename(canonical) || canonical).slice(0, 80),
+        addedAt: new Date().toISOString(),
+      };
+      state.folders.push(entry);
+      results.push(entry);
+      dirty = true;
+    }
+    if (dirty) persist(state);
+    return results;
+  }
+
   function removeFolder(folderId) {
     const state = getState();
     const before = state.folders.length;
@@ -561,6 +598,18 @@ export function createFileOrganizer({
     if (state.folders.length === before) return false;
     persist(state);
     return true;
+  }
+
+  function removeFolders(folderIds) {
+    if (!Array.isArray(folderIds) || folderIds.length === 0) return 0;
+    const drop = new Set(folderIds.filter(Boolean));
+    if (!drop.size) return 0;
+    const state = getState();
+    const before = state.folders.length;
+    state.folders = state.folders.filter((f) => !drop.has(f.id));
+    const removed = before - state.folders.length;
+    if (removed > 0) persist(state);
+    return removed;
   }
 
   function requireApprovedFolder(folderIdOrPath) {
@@ -1570,9 +1619,16 @@ export function createFileOrganizer({
         // Only after independent post-restore SHA-256 verification succeeds do we update journal records.
         let journalOk;
         try {
-          const u1 = journalApi.updateFileJournalEntry(undoJournalId, { status: "applied" });
-          const u2 = op.journalId ? journalApi.updateFileJournalEntry(op.journalId, { status: "undone" }) : true;
-          journalOk = Boolean(u1 && u2);
+          if (typeof journalApi.updateFileJournalEntries === "function") {
+            const updates = [{ id: undoJournalId, patch: { status: "applied" } }];
+            if (op.journalId) updates.push({ id: op.journalId, patch: { status: "undone" } });
+            const batchUpdate = journalApi.updateFileJournalEntries(updates);
+            journalOk = Boolean(batchUpdate?.ok);
+          } else {
+            const u1 = journalApi.updateFileJournalEntry(undoJournalId, { status: "applied" });
+            const u2 = op.journalId ? journalApi.updateFileJournalEntry(op.journalId, { status: "undone" }) : true;
+            journalOk = Boolean(u1 && u2);
+          }
         } catch {
           journalOk = false;
         }
@@ -1730,7 +1786,9 @@ export function createFileOrganizer({
 
   return {
     approveFolder,
+    approveFolders,
     removeFolder,
+    removeFolders,
     scanFolder,
     createPlan,
     executePlan,

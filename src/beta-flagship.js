@@ -50,7 +50,7 @@ function sha256(buf) {
 
 function writeStateAtomic(filePath, obj) {
   const tmp = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: 0o600 });
+  writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
   renameSync(tmp, filePath);
 }
 
@@ -163,8 +163,13 @@ export function createBetaFlagshipDemo({ dataDir, docLibrary, fileOrganizer, wor
     const prev = loadState();
     // Clean any previous sandbox folder registrations cleanly before creating fresh sandbox
     if (prev.docFolderId) { try { docLibrary.removeFolder(prev.docFolderId); } catch {} }
-    if (prev.orgFolderId) { try { fileOrganizer.removeFolder(prev.orgFolderId); } catch {} }
-    if (prev.reportOrgFolderId) { try { fileOrganizer.removeFolder(prev.reportOrgFolderId); } catch {} }
+    const prevOrgIds = [prev.orgFolderId, prev.reportOrgFolderId].filter(Boolean);
+    if (prevOrgIds.length) {
+      try {
+        if (typeof fileOrganizer.removeFolders === "function") fileOrganizer.removeFolders(prevOrgIds);
+        else for (const id of prevOrgIds) fileOrganizer.removeFolder(id);
+      } catch {}
+    }
     if (prev.workflowId) { try { workflowStudio.deleteWorkflow(prev.workflowId); } catch {} }
 
     rmSync(sandboxDir, { recursive: true, force: true });
@@ -179,11 +184,18 @@ export function createBetaFlagshipDemo({ dataDir, docLibrary, fileOrganizer, wor
       beforeHashes[name] = sha256(buf);
     }
 
-    // Register through REAL production services
+    // Register through REAL production services (incremental reindex, batched folder approval)
     const docFolder = docLibrary.addFolder({ path: filesDir, label: "[DEMO] Flagship Project Docs" });
-    await docLibrary.reindex({ force: true });
-    const orgFolder = fileOrganizer.approveFolder(filesDir, "[DEMO] Flagship Organize Root");
-    const reportOrgFolder = fileOrganizer.approveFolder(reportsDir, "[DEMO] Flagship Reports Root");
+    await docLibrary.reindex({ force: false });
+    const [orgFolder, reportOrgFolder] = typeof fileOrganizer.approveFolders === "function"
+      ? fileOrganizer.approveFolders([
+          { path: filesDir, label: "[DEMO] Flagship Organize Root" },
+          { path: reportsDir, label: "[DEMO] Flagship Reports Root" },
+        ])
+      : [
+          fileOrganizer.approveFolder(filesDir, "[DEMO] Flagship Organize Root"),
+          fileOrganizer.approveFolder(reportsDir, "[DEMO] Flagship Reports Root"),
+        ];
 
     const fileNames = Object.keys(files);
     const leftName = fileNames.find((n) => n.includes("v1")) || fileNames[0];
@@ -325,8 +337,13 @@ export function createBetaFlagshipDemo({ dataDir, docLibrary, fileOrganizer, wor
   function cleanup() {
     const st = loadState();
     if (st.docFolderId && docLibrary) { try { docLibrary.removeFolder(st.docFolderId); } catch {} }
-    if (st.orgFolderId && fileOrganizer) { try { fileOrganizer.removeFolder(st.orgFolderId); } catch {} }
-    if (st.reportOrgFolderId && fileOrganizer) { try { fileOrganizer.removeFolder(st.reportOrgFolderId); } catch {} }
+    const orgIds = [st.orgFolderId, st.reportOrgFolderId].filter(Boolean);
+    if (orgIds.length && fileOrganizer) {
+      try {
+        if (typeof fileOrganizer.removeFolders === "function") fileOrganizer.removeFolders(orgIds);
+        else for (const id of orgIds) fileOrganizer.removeFolder(id);
+      } catch {}
+    }
     if (st.workflowId && workflowStudio) { try { workflowStudio.deleteWorkflow(st.workflowId); } catch {} }
     rmSync(sandboxDir, { recursive: true, force: true });
     return { removed: true, sandboxRemoved: !existsSync(sandboxDir) };
