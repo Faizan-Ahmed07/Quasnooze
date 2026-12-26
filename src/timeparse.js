@@ -22,26 +22,82 @@ const NUMBER_WORDS = {
   sixty: 60, ninety: 90, half: 0.5, quarter: 0.25,
 };
 
-/** "6pm", "6:30 pm", "18:30", "9 in the morning", "noon", "midnight" → {h, m} */
+const CLOCK_WORDS = Object.freeze({
+  one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
+  seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
+});
+
+const WEEKDAYS = Object.freeze({
+  sunday: 0, sun: 0,
+  monday: 1, mon: 1,
+  tuesday: 2, tue: 2, tues: 2,
+  wednesday: 3, wed: 3,
+  thursday: 4, thu: 4, thurs: 4,
+  friday: 5, fri: 5,
+  saturday: 6, sat: 6,
+});
+
+function applyDayPartQualifier(h, t) {
+  if (/\b(?:evening|night|tonight|afternoon)\b/.test(t) && h >= 1 && h < 12) {
+    if (/\bafternoon\b/.test(t)) return h <= 6 ? h + 12 : h;
+    return h + 12;
+  }
+  if (/\bmorning\b/.test(t) && h === 12) return 0;
+  return h;
+}
+
+/** "6pm", "6:30 pm", "18:30", "evening at six", "half past six", "noon", "midnight" → {h, m} */
 export function parseClock(text) {
   const t = String(text).toLowerCase().trim();
   if (/\bnoon\b/.test(t)) return { h: 12, m: 0 };
   if (/\bmidnight\b/.test(t)) return { h: 0, m: 0 };
 
+  // "half past six", "quarter past 4", "quarter to 5"
+  const relClock = /\b(half|quarter)\s+(past|to)\s+(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(am|pm)?\b/.exec(t);
+  if (relClock) {
+    const rawH = /^\d/.test(relClock[3]) ? Number(relClock[3]) : CLOCK_WORDS[relClock[3]];
+    const mer = relClock[4];
+    if (mer && (rawH < 1 || rawH > 12)) return null;
+    if (!mer && rawH > 23) return null;
+    let h = rawH;
+    if (mer === "pm" && h < 12) h += 12;
+    else if (mer === "am" && h === 12) h = 0;
+    else if (!mer) h = applyDayPartQualifier(h, t);
+    if (relClock[2] === "past") {
+      return { h, m: relClock[1] === "half" ? 30 : 15 };
+    }
+    return { h: (h + 23) % 24, m: relClock[1] === "quarter" ? 45 : 30 };
+  }
+
   const m = /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/.exec(t);
-  if (!m) return null;
-  let h = Number(m[1]);
-  const min = m[2] ? Number(m[2]) : 0;
-  const mer = m[3];
-  if (min > 59) return null;
-  // "13pm" and "99pm" used to survive this parse and become 13:00 and +4 days,
-  // because setHours() rolls over silently. A time nobody said is worse than a
-  // time we admit we could not read.
-  if (mer && (h < 1 || h > 12)) return null;
-  if (mer === "pm" && h < 12) h += 12;
-  if (mer === "am" && h === 12) h = 0;
-  if (!mer && h > 23) return null;
-  return { h, m: min };
+  if (m) {
+    let h = Number(m[1]);
+    const min = m[2] ? Number(m[2]) : 0;
+    const mer = m[3];
+    if (min > 59) return null;
+    // "13pm" and "99pm" used to survive this parse and become 13:00 and +4 days,
+    // because setHours() rolls over silently. A time nobody said is worse than a
+    // time we admit we could not read.
+    if (mer && (h < 1 || h > 12)) return null;
+    if (mer === "pm" && h < 12) h += 12;
+    else if (mer === "am" && h === 12) h = 0;
+    else if (!mer && h <= 23) h = applyDayPartQualifier(h, t);
+    if (!mer && h > 23) return null;
+    return { h, m: min };
+  }
+
+  // Word-number clock: "at six", "evening at six", "morning at nine"
+  const wordMatch = /\b(?:at\s+|by\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*(am|pm)?\b/.exec(t);
+  if (wordMatch) {
+    let h = CLOCK_WORDS[wordMatch[1]];
+    const mer = wordMatch[2];
+    if (mer === "pm" && h < 12) h += 12;
+    else if (mer === "am" && h === 12) h = 0;
+    else if (!mer) h = applyDayPartQualifier(h, t);
+    return { h, m: 0 };
+  }
+
+  return null;
 }
 
 function addDays(date, n) {
@@ -93,13 +149,68 @@ export function parseWhen(phrase, now = new Date()) {
     }
   }
 
-  // ── "tomorrow", "tomorrow at 9am" ──
+  // ── "day after tomorrow" (Indian English everyday staple) ──
+  if (/\bday after tomorrow\b/.test(raw)) {
+    const rest = raw.replace(/\bday after tomorrow\b/, "");
+    const clock = parseClock(rest);
+    const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
+      : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
+        : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
+          : { h: 9, m: 0 };
+    const base = addDays(now, 2);
+    return {
+      at: atClock(base, clock || defaultClock),
+      kind: "day_after_tomorrow",
+      phrase: raw,
+    };
+  }
+
+  // ── "tomorrow", "tomorrow at 9am", "tomorrow evening at six" ──
   if (/\btomorrow\b/.test(raw)) {
-    const clock = parseClock(raw.replace(/tomorrow/, ""));
+    const rest = raw.replace(/\btomorrow\b/, "");
+    const clock = parseClock(rest);
+    const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
+      : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
+        : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
+          : { h: 9, m: 0 };
     const base = addDays(now, 1);
     return {
-      at: clock ? atClock(base, clock) : atClock(base, { h: 9, m: 0 }),
+      at: atClock(base, clock || defaultClock),
       kind: "tomorrow",
+      phrase: raw,
+    };
+  }
+
+  // ── "tonight", "tonight at 8", "this evening at six" ──
+  if (/\b(?:tonight|this evening|this afternoon|this morning)\b/.test(raw)) {
+    const clock = parseClock(raw);
+    const defaultClock = /\bafternoon\b/.test(raw) ? { h: 14, m: 0 }
+      : /\bmorning\b/.test(raw) ? { h: 9, m: 0 }
+        : /\btonight\b/.test(raw) ? { h: 20, m: 0 }
+          : { h: 18, m: 0 };
+    let at = atClock(now, clock || defaultClock);
+    if (at.getTime() <= now.getTime()) at = addDays(at, 1);
+    return { at, kind: "daypart", phrase: raw };
+  }
+
+  // ── weekdays: "next Friday at 10 AM", "this Monday", "on Wednesday at 4pm", "Friday" ──
+  const wdMatch = /\b(?:(next|this|on)\s+)?(sunday|sun|monday|mon|tuesday|tues?|wednesday|wed|thursday|thurs?|friday|fri|saturday|sat)\b/.exec(raw);
+  if (wdMatch) {
+    const qualifier = wdMatch[1] || "";
+    const targetDow = WEEKDAYS[wdMatch[2]];
+    let delta = (targetDow - now.getDay() + 7) % 7;
+    if (delta === 0) delta = 7;
+    if (qualifier === "next" && delta <= 2) delta += 7;
+    const rest = raw.replace(wdMatch[0], "");
+    const clock = parseClock(rest);
+    const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
+      : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
+        : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
+          : { h: 9, m: 0 };
+    const base = addDays(now, delta);
+    return {
+      at: atClock(base, clock || defaultClock),
+      kind: "weekday",
       phrase: raw,
     };
   }
