@@ -19,6 +19,13 @@ import { closeSync, existsSync, fsyncSync, fstatSync, mkdirSync, openSync, readS
 import { dirname, join, resolve } from "node:path";
 import { isProtectedPath, isSensitiveEnvFile, isWithin } from "./path-containment.js";
 import { DAYS, parseCadence } from "./schedules.js";
+import {
+  zonedWallParts,
+  zonedWallToUtcMs,
+  zonedOffsetLabel,
+  isNearDstTransition,
+  resolveCalendarDateRange,
+} from "./timezone.js";
 
 export const WORKFLOW_STATES = Object.freeze([
   "DRAFT",
@@ -357,70 +364,26 @@ export function parseTrigger(raw) {
   return { kind: "manual", label: "Manual" };
 }
 
-function zonedWallParts(date, timeZone) {
-  if (!timeZone) {
-    return {
-      year: date.getFullYear(),
-      month: date.getMonth() + 1,
-      day: date.getDate(),
-      hour: date.getHours(),
-      minute: date.getMinutes(),
-      weekday: date.getDay(),
-    };
-  }
-  try {
-    const fmt = new Intl.DateTimeFormat("en-GB", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      weekday: "short",
-      hour12: false,
-    });
-    const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
-    return {
-      year: Number(parts.year),
-      month: Number(parts.month),
-      day: Number(parts.day),
-      hour: Number(parts.hour) % 24,
-      minute: Number(parts.minute),
-      weekday: DAYS.indexOf(String(parts.weekday).toLowerCase().slice(0, 3)),
-    };
-  } catch {
-    return {
-      year: date.getFullYear(),
-      month: date.getMonth() + 1,
-      day: date.getDate(),
-      hour: date.getHours(),
-      minute: date.getMinutes(),
-      weekday: date.getDay(),
-    };
-  }
-}
-
-/**
- * Convert a wall-clock date/time in `timeZone` to a UTC epoch millisecond timestamp.
- * Performs two iterations so DST transitions resolve accurately.
- */
-function zonedWallToUtcMs(year, month, day, hour, minute, timeZone) {
-  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  if (!timeZone) return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
-  try {
-    // Verify timezone validity once via Intl
-    Intl.DateTimeFormat(undefined, { timeZone });
-  } catch {
-    return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
-  }
-  let ts = guessUtc;
-  for (let i = 0; i < 2; i++) {
-    const p = zonedWallParts(new Date(ts), timeZone);
-    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
-    const offset = asUtc - ts;
-    ts = guessUtc - offset;
-  }
-  return ts;
+export function buildOccurrenceReportFileName({
+  baseFileName = "workflow-report.md",
+  dueMs = null,
+  timeZone = "",
+  workflowId = "",
+  includeWorkflowTag = false,
+} = {}) {
+  const sanitized = String(baseFileName || "workflow-report.md").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-");
+  if (!Number.isFinite(dueMs)) return sanitized;
+  const dot = sanitized.lastIndexOf(".");
+  const stem = dot > 0 ? sanitized.slice(0, dot) : sanitized;
+  const ext = dot > 0 ? sanitized.slice(dot) : ".md";
+  const tz = timeZone || undefined;
+  const p = zonedWallParts(dueMs, tz);
+  const stamp = `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}-${String(p.hour).padStart(2, "0")}${String(p.minute).padStart(2, "0")}`;
+  const dstSuffix = isNearDstTransition(dueMs, tz) ? `-${zonedOffsetLabel(dueMs, tz).replace("+", "p")}` : "";
+  const wfTag = includeWorkflowTag && workflowId
+    ? `-${createHash("sha256").update(String(workflowId)).digest("hex").slice(0, 6)}`
+    : "";
+  return `${stem}-${stamp}${dstSuffix}${wfTag}${ext}`;
 }
 
 export function computeNextRun(trigger, { enabled = true, fromMs = Date.now(), skipOnce = false } = {}) {
@@ -536,9 +499,21 @@ export function parseWorkflowRequest(rawText, { defaultTimezone = "" } = {}) {
   }
   if (/\b(document|documents|doc|docs|notes|modified|yesterday|invoice|meeting)\b/i.test(lower) && !/\borganiz\w*\b/i.test(lower)) {
     const inferredQuery = lower.includes("meeting") ? "meeting" : lower.includes("invoice") ? "invoice" : /\bproject\b/i.test(lower) ? "project" : "";
+    const parsedRange = resolveCalendarDateRange(text);
     const inferredDays = lower.includes("yesterday") ? 2 : (/\b(this|last|past)\s+month\b/i.test(lower) ? 30 : 7);
+    const dateRange = parsedRange ? parsedRange.matchedPhrase : (/\byesterday\b/i.test(lower) ? "" : (trigger.kind === "weekly" ? "this week" : ""));
     params.push({ name: "query", type: "search_query", required: false, defaultValue: inferredQuery, label: "Search query" });
-    pushStep("docs.search", "Search recent documents", { query: "{{query}}", days: inferredDays, limit: 6 }, false);
+    pushStep(
+      "docs.search",
+      "Search recent documents",
+      {
+        query: "{{query}}",
+        days: inferredDays,
+        ...(dateRange ? { dateRange } : {}),
+        limit: 6,
+      },
+      false,
+    );
   }
   if (/\b(compar(?:e|es|ed|ing|ison)|diff|differences|updated version)\b/i.test(lower)) {
     params.push({ name: "leftPath", type: "file", required: true, defaultValue: "", label: "Earlier file path" });
@@ -564,8 +539,15 @@ export function parseWorkflowRequest(rawText, { defaultTimezone = "" } = {}) {
     pushStep("summary.build", "Prepare local summary", { title: "Workflow Summary", format: "markdown" }, true);
   }
   if (wantsSaveReport) {
+    const defaultFileName = trigger.kind === "weekly"
+      ? "weekly-summary.md"
+      : trigger.kind === "daily"
+        ? "daily-summary.md"
+        : trigger.kind === "monthly"
+          ? "monthly-summary.md"
+          : "workflow-report.md";
     params.push({ name: "reportFolder", type: "folder", required: true, defaultValue: "", label: "Approved report folder" });
-    pushStep("report.save", "Save verified summary report", { folder: "{{reportFolder}}", fileName: "workflow-report.md" }, true);
+    pushStep("report.save", "Save verified summary report", { folder: "{{reportFolder}}", fileName: defaultFileName }, true);
   }
 
   if (!steps.length) {
@@ -1002,18 +984,28 @@ export function createWorkflowEngine({
       }
       case "docs.search": {
         if (!services.docSearch) return { ok: false, verified: false, error: "Document Intelligence unavailable." };
+        const range = args.dateRange
+          ? resolveCalendarDateRange(String(args.dateRange), {
+            now: new Date(Number.isFinite(ctx.dueMs) ? ctx.dueMs : ctx.nowMs),
+            timeZone: ctx.trigger?.timezone || undefined,
+          })
+          : null;
         const res = await services.docSearch({
           query: String(args.query || ""),
-          days: Number(args.days || 0),
+          days: range ? 0 : Number(args.days || 0),
+          ...(range ? { startMs: range.startMs, endMs: range.endMs } : {}),
           limit: Number(args.limit || 5),
           ...(args.folderId ? { folderId: String(args.folderId) } : {}),
         });
         const hits = res.hits || [];
+        const rangeNote = range ? ` [${range.label}: ${range.startDate} to ${range.endDate} ${range.timeZone}]` : "";
         return {
           ok: true,
           verified: true,
-          evidence: `Searched approved documents (${hits.length} fresh hit(s) in ${res.searchMs ?? 0} ms).`,
-          summary: `${hits.length} matching doc(s)`,
+          evidence: hits.length
+            ? `Searched approved documents${rangeNote} (${hits.length} fresh hit(s) in ${res.searchMs ?? 0} ms).`
+            : `No approved documents matched${rangeNote}.`,
+          summary: `${hits.length} matching doc(s)${rangeNote}`,
           data: hits,
         };
       }
@@ -1073,7 +1065,11 @@ export function createWorkflowEngine({
         return { ok: false, verified: false, pauseForApproval: true, message: String(args.message || "Owner approval required to continue."), summary: "Awaiting approval" };
       }
       case "summary.build": {
-        const lines = [`# ${args.title || "Workflow Summary"}`, `Generated: ${new Date().toISOString()}`, ""];
+        const refMs = Number.isFinite(ctx.dueMs) ? ctx.dueMs : ctx.nowMs;
+        const lines = [`# ${args.title || "Workflow Summary"}`, `Generated: ${new Date(refMs).toISOString()}`];
+        if (ctx.occurrenceKey) lines.push(`Occurrence: ${ctx.occurrenceKey}`);
+        if (ctx.trigger?.timezone && ctx.trigger.kind !== "manual") lines.push(`Timezone: ${ctx.trigger.timezone}`);
+        lines.push("");
         const citations = [];
         for (const [sid, out] of Object.entries(ctx.stepOutputs)) {
           lines.push(`## Step ${sid}: ${out.label}`);
@@ -1096,7 +1092,8 @@ export function createWorkflowEngine({
       }
       case "report.save": {
         const rawFolder = String(args.folder || "").trim();
-        const fileName = String(args.fileName || "workflow-report.md").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-");
+        const baseFileName = String(args.fileName || "workflow-report.md").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-");
+        const isRecurring = ctx.triggerSource === "schedule" && ctx.trigger?.kind && !["manual", "startup", "event"].includes(ctx.trigger.kind);
         if (!rawFolder) {
           if (step.required) {
             return { ok: false, verified: false, error: "Required report folder is missing." };
@@ -1113,8 +1110,58 @@ export function createWorkflowEngine({
         if (services.isApprovedFolder && !services.isApprovedFolder(folder)) {
           return { ok: false, verified: false, error: "Report folder is not inside an approved directory." };
         }
-        const target = resolve(join(folder, fileName));
+        const dueMsForName = isRecurring ? (Number.isFinite(ctx.dueMs) ? ctx.dueMs : ctx.nowMs) : null;
+        let fileName = isRecurring
+          ? buildOccurrenceReportFileName({
+            baseFileName,
+            dueMs: dueMsForName,
+            timeZone: ctx.trigger?.timezone || "",
+            workflowId: ctx.workflowId,
+            includeWorkflowTag: false,
+          })
+          : baseFileName;
+        let target = resolve(join(folder, fileName));
         if (!isWithin(folder, target)) return { ok: false, verified: false, error: "Report filename escaped target folder." };
+
+        // Cross-workflow deterministic disambiguation (never overwrite another workflow's report,
+        // and NEVER treat an unrelated pre-existing external file as proof of success).
+        if (isRecurring && existsSync(target)) {
+          const owningExec = (ctx.existingExecutions || []).find((ex) => (
+            ex.stepResults || []
+          ).some((sr) => sr.action === "report.save" && sr.data?.path && resolve(sr.data.path) === target));
+          if (owningExec && owningExec.workflowId === ctx.workflowId && owningExec.triggerKey === ctx.occurrenceKey) {
+            // Check exact checksum match for idempotent retry of the same occurrence.
+            const prevStep = (owningExec.stepResults || []).find((sr) => sr.action === "report.save" && sr.data?.path && resolve(sr.data.path) === target);
+            const expectedBufRetry = Buffer.from(ctx.lastSummary || "No summary generated.", "utf8");
+            const expectedShaRetry = createHash("sha256").update(expectedBufRetry).digest("hex");
+            if (prevStep?.data?.sha256 === expectedShaRetry) {
+              return {
+                ok: true,
+                verified: true,
+                evidence: `Existing report ${fileName} already verified for occurrence ${ctx.occurrenceKey}.`,
+                summary: `Verified ${fileName}`,
+                data: { ...prevStep.data, idempotentMatch: true },
+              };
+            }
+            return {
+              ok: false,
+              verified: false,
+              error: `Conflicting existing report "${fileName}" for occurrence ${ctx.occurrenceKey}; refusing to overwrite.`,
+            };
+          }
+          if (owningExec && owningExec.workflowId !== ctx.workflowId) {
+            fileName = buildOccurrenceReportFileName({
+              baseFileName,
+              dueMs: dueMsForName,
+              timeZone: ctx.trigger?.timezone || "",
+              workflowId: ctx.workflowId,
+              includeWorkflowTag: true,
+            });
+            target = resolve(join(folder, fileName));
+            if (!isWithin(folder, target)) return { ok: false, verified: false, error: "Report filename escaped target folder." };
+          }
+        }
+
         mkdirSync(dirname(target), { recursive: true });
         const expectedBuf = Buffer.from(ctx.lastSummary || "No summary generated.", "utf8");
         const expectedSha256 = createHash("sha256").update(expectedBuf).digest("hex");
@@ -1143,7 +1190,7 @@ export function createWorkflowEngine({
             try { closeSync(fd); } catch { /* ignore */ }
           }
           if (err?.code === "EEXIST") {
-            return { ok: false, verified: false, error: "Report file already exists; refusing to silently overwrite." };
+            return { ok: false, verified: false, error: `Report file "${fileName}" already exists; refusing to silently overwrite.` };
           }
           if (created) {
             try { unlinkSync(target); } catch { /* surface error below */ }
@@ -1160,7 +1207,7 @@ export function createWorkflowEngine({
             ok: false,
             verified: false,
             error: `Report content integrity mismatch after write (expected sha256:${expectedSha256.slice(0, 12)}, got sha256:${actualSha256.slice(0, 12)}).`,
-            data: { path: target, expectedSha256, actualSha256 },
+            data: { path: target, fileName, occurrenceKey: ctx.occurrenceKey || null, expectedSha256, actualSha256 },
           };
         }
         return {
@@ -1168,7 +1215,16 @@ export function createWorkflowEngine({
           verified: true,
           evidence: `Independently verified report (${actualBuf.byteLength} bytes, sha256:${actualSha256.slice(0, 12)}, fsynced) at ${fileName}.`,
           summary: `Verified ${fileName}`,
-          data: { path: target, bytes: actualBuf.byteLength, sha256: actualSha256, fsynced: true },
+          data: {
+            path: target,
+            fileName,
+            occurrenceKey: ctx.occurrenceKey || null,
+            dueAt: Number.isFinite(dueMsForName) ? new Date(dueMsForName).toISOString() : null,
+            bytes: actualBuf.byteLength,
+            sha256: actualSha256,
+            fsynced: true,
+            verified: true,
+          },
         };
       }
       default:
@@ -1186,6 +1242,7 @@ export function createWorkflowEngine({
     idempotencyKey = "",
     executionId: requestedExecutionId = "",
     nowMs = Date.now(),
+    dueMs = null,
   }) {
     const state = getState();
     reconcileInterruptedExecutions(state);
@@ -1334,6 +1391,13 @@ export function createWorkflowEngine({
     const ctx = {
       params: resolvedParams,
       approved: Boolean(approved),
+      workflowId: wf.id,
+      trigger: wf.trigger,
+      triggerSource,
+      occurrenceKey: triggerKey || "",
+      dueMs: Number.isFinite(dueMs) ? dueMs : (triggerSource === "schedule" ? nowMs : null),
+      nowMs,
+      existingExecutions: state.executions,
       stepOutputs: {},
       lastPlan: existingExec?.checkpoint?.lastPlan || null,
       lastBatch: null,
@@ -1413,7 +1477,9 @@ export function createWorkflowEngine({
             evidence: out.evidence || "",
             summary: out.summary || "",
             attempts: attempt,
-            data: step.action === "summary.build" ? { text: out.data?.text } : undefined,
+            data: step.action === "summary.build"
+              ? { text: out.data?.text }
+              : (step.action === "report.save" ? out.data : undefined),
           });
           exec.checkpoint = { nextIndex: i + 1, inFlightStep: null, lastPlan: ctx.lastPlan, lastSummary: ctx.lastSummary };
           if (isConsequential && !isLastStep) {
@@ -1598,6 +1664,7 @@ export function createWorkflowEngine({
           approved: false,
           idempotencyKey: occurrenceKey,
           nowMs: Math.max(nowMs, dueMs),
+          dueMs,
         });
         outcomes.push({
           workflowId: wf.id,
