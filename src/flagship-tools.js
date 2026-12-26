@@ -119,7 +119,6 @@ export function buildFlagshipTools({
                 limit: safeLimit,
               });
               if (Array.isArray(alt?.hits) && alt.hits.length) {
-                result = alt;
                 hits = alt.hits;
                 matchedVia = "indian_amount";
                 break;
