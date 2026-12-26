@@ -1,0 +1,227 @@
+/**
+ * tool-router.js — progressive, intent- and referent-aware tool schema routing
+ * for constrained local context windows (e.g. 8,192 tokens on qwen3:4b).
+ *
+ * Instead of attaching all 41–51+ tool schemas (~4,500–5,100 tokens) to every
+ * single message, route only:
+ *   1. The compact everyday core tools (ordinary turns < 800 tokens target),
+ *   2. Domain tool groups touched by the current prompt, active session referents,
+ *      prior tool calls in the same turn, or uploaded attachments,
+ *   3. Owner-installed extensions (`mcp__*`, custom tools, `run_macro`).
+ *
+ * All parameter names, types, enums, and required fields stay completely intact.
+ */
+import { FLAGSHIP_TOOL_GROUPS, FLAGSHIP_TOOL_NAMES } from "./flagship-tools.js";
+import { toolFamily } from "./agent/referents.js";
+
+/** Core everyday tools kept on compact ordinary turns (tasks, reminders, memory, calc, time). */
+export const CORE_TOOL_NAMES = new Set([
+  "time_now",
+  "calculator",
+  "add_task",
+  "list_tasks",
+  "update_task",
+  "cancel_task",
+  "complete_task",
+  "remind",
+  "list_reminders",
+  "cancel_reminder",
+  "remember",
+  "recall",
+  "forget",
+]);
+
+export const TOOL_GROUPS = Object.freeze({
+  core: Object.freeze([...CORE_TOOL_NAMES]),
+  docs: Object.freeze([...FLAGSHIP_TOOL_GROUPS.docs, "search_documents"]),
+  organize: Object.freeze([...FLAGSHIP_TOOL_GROUPS.organize]),
+  workflow: Object.freeze([...FLAGSHIP_TOOL_GROUPS.workflow, "schedule"]),
+  files: Object.freeze([
+    "read_file", "write_file", "list_dir", "grep", "scan_project",
+    "move_path", "rename_path", "trash_path", "undo_last", "list_recent_changes",
+  ]),
+  shell: Object.freeze(["shell"]),
+  web: Object.freeze(["search_web", "open_url"]),
+  history: Object.freeze(["search_history"]),
+  desktop: Object.freeze([
+    "list_windows", "focus_window", "minimise_window", "close_window",
+    "type_text", "find_on_screen", "click_on_screen", "launch_app",
+    "screenshot", "system_control",
+  ]),
+  clipboard: Object.freeze(["read_clipboard", "write_clipboard"]),
+  tracker: Object.freeze(["tracker_list_tickets", "tracker_read_ticket", "tracker_draft_ticket"]),
+});
+
+const KNOWN_GROUPED_TOOLS = new Set(Object.values(TOOL_GROUPS).flat());
+
+const REFERENT_FAMILY_TO_GROUPS = Object.freeze({
+  document: ["docs"],
+  search: ["docs"],
+  organize: ["organize"],
+  workflow: ["workflow"],
+  schedule: ["workflow"],
+  file: ["files"],
+  shell: ["shell"],
+  url: ["web"],
+  window: ["desktop"],
+  screen: ["desktop"],
+  app: ["desktop"],
+  system: ["desktop"],
+  clipboard: ["clipboard"],
+  ticket: ["tracker"],
+});
+
+/** Minimal everyday tool subset used when a message is pure conversation (no action verbs or referents). */
+const MINIMAL_CORE_TOOLS = new Set([
+  "time_now",
+  "calculator",
+  "add_task",
+  "list_tasks",
+  "remind",
+  "list_reminders",
+  "remember",
+  "recall",
+]);
+
+function addGroup(set, groupName) {
+  const members = TOOL_GROUPS[groupName];
+  if (!members) return;
+  for (const name of members) set.add(name);
+}
+
+/**
+ * Determine which tool groups match a user request + active session referents.
+ * Returns `{ names: Set<string>, groups: Set<string>, compactDescriptions: boolean }`.
+ */
+export function selectToolsForTurn({
+  text = "",
+  referents = null,
+  hasAttachments = false,
+  executedTools = [],
+  allRegisteredNames = null,
+} = {}) {
+  const t = String(text || "").toLowerCase();
+  const groups = new Set();
+  const names = new Set();
+
+  const refTargets = referents?.targets && typeof referents.targets === "object" ? referents.targets : {};
+  const hasDocRef = Boolean(refTargets.document || refTargets.search);
+  const hasOrgRef = Boolean(refTargets.organize);
+  const hasWfRef = Boolean(refTargets.workflow || refTargets.schedule);
+  const hasFileRef = Boolean(refTargets.file);
+  const hasTaskRef = Boolean(refTargets.task || refTargets.reminder);
+
+  // 1. Active session referents keep their tool families reachable even when the
+  //    follow-up omits literal keywords ("compare them", "undo that", "use the same folder").
+  for (const family of Object.keys(refTargets)) {
+    const mapped = REFERENT_FAMILY_TO_GROUPS[family];
+    if (mapped) mapped.forEach((g) => groups.add(g));
+  }
+
+  // 2. Keep any tool group already used earlier in this same turn (round > 0).
+  for (const toolName of executedTools) {
+    names.add(toolName);
+    const fam = toolFamily(toolName);
+    const mapped = REFERENT_FAMILY_TO_GROUPS[fam];
+    if (mapped) mapped.forEach((g) => groups.add(g));
+    if (FLAGSHIP_TOOL_NAMES.has(toolName)) {
+      if (FLAGSHIP_TOOL_GROUPS.docs.includes(toolName)) groups.add("docs");
+      if (FLAGSHIP_TOOL_GROUPS.organize.includes(toolName)) groups.add("organize");
+      if (FLAGSHIP_TOOL_GROUPS.workflow.includes(toolName)) groups.add("workflow");
+    }
+  }
+
+  // 3. Domain intent detection (broad enough for natural paraphrases & short follow-ups).
+  const wantsDocs = hasAttachments
+    ? /\b(approved folder|document library|compare|versions?|other documents?|my documents?|previous version|search)\b/.test(t)
+    : /\b(doc|docs|document|documents|proposal|proposals|report|reports|invoice|invoices|gst|pdf|pdfs|compare|comparison|diff|version|versions|previous version|budget|lakh|crore|financial year|fiscal year|summary|summarize|summarise|cite|citation|source|sources|clause|contract|policy|notes)\b/.test(t);
+
+  const wantsOrg = /\b(organize|organise|downloads|desktop|tidy|sort|group|batch|plan|preview|undo|revert|rollback|pdfs?|untouched|exclude|duplicates?|cleanup|clean up)\b/.test(t);
+
+  const wantsWf = /\b(workflow|workflows|routine|routines|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|weekday|weekend|morning|evening)|weekly|monthly|daily\s+at|schedule|scheduled|automate|automation|recur|recurring|save\s+(?:it|that|this|the\s+report|the\s+summary)|do\s+(?:this|that)\s+every)\b/.test(t);
+
+  const wantsFiles = /\b(file|files|dir|directory|folders?|read\s+(?:file|the|this|my)|write\s+(?:file|to)|edit\s+(?:file|the|this)|save\s+(?:file|to|as)|open\s+(?:file|folder|dir|path)|rename|move\s+(?:file|path|the)|trash|delete\s+(?:file|path|the)|grep|search code|project|repo|recent changes|revert\s+(?:file|edit)|path|src\/|test\/|package\.json|\.js|\.ts|\.md|\.json|\.txt)\b/.test(t);
+
+  const wantsShell = /\b(shell|command|terminal|bash|powershell|cmd|run\s+npm|run\s+git|run\s+node|pytest|npm\s+|git\s+|curl\s+|python\s+|script|build|compile|execute\s+command)\b/.test(t);
+
+  const wantsWeb = /\b(web|online|internet|google|browse|url|https?:\/\/|website|open\s+site|look\s+up|latest\s+news)\b/.test(t);
+
+  const wantsHistory = /\b(history|earlier|last\s+time|previous\s+chat|did\s+we\s+talk|remember\s+when|what\s+did\s+i\s+say|yesterday['’]?s?\s+chat)\b/.test(t);
+
+  const wantsDesktop = /\b(window|windows|focus|minimi[sz]e|close\s+app|click|screen|type\s+text|launch|open\s+app|screenshot|volume|brightness|mute|battery|dark\s+mode|lock\s+screen|bluetooth|wifi|wi-fi)\b/.test(t);
+
+  const wantsClipboard = /\b(clipboard|copied|paste|copy\s+this)\b/.test(t);
+
+  const wantsTracker = /\b(ticket|tickets|jira|linear|issue|issues|sprint|bug|backlog)\b/.test(t);
+
+  const wantsTaskOrRemind = /\b(task|tasks|todo|to-do|remind|reminder|reminders|change\s+it|make\s+that|cancel|update|finish|complete|done|tomorrow|friday|monday|tuesday|wednesday|thursday|saturday|sunday|evening|morning|afternoon|tonight|pm|am)\b/.test(t);
+
+  const wantsMemory = /\b(remember|recall|forget|my\s+preference|my\s+name|my\s+timezone|save\s+this\s+fact)\b/.test(t);
+
+  const wantsCalcOrTime = /\b(time|clock|date|day\s+is\s+it|timezone|calculate|math|percent|gst|plus|minus|times|divided|total|sum|[\d]+\s*[+\-*/%]\s*[\d]+)\b/.test(t);
+
+  if (wantsDocs) groups.add("docs");
+  if (wantsOrg) groups.add("organize");
+  if (wantsWf) groups.add("workflow");
+  if (wantsFiles) groups.add("files");
+  if (wantsShell) groups.add("shell");
+  if (wantsWeb) groups.add("web");
+  if (wantsHistory) groups.add("history");
+  if (wantsDesktop) groups.add("desktop");
+  if (wantsClipboard) groups.add("clipboard");
+  if (wantsTracker) groups.add("tracker");
+
+  // Short deictic follow-ups ("save it", "cancel that", "undo that", "compare them", "exclude pdfs")
+  if (/\b(compare\s+(?:them|those|both|the\s+two))\b/.test(t)) groups.add("docs");
+  if (/\b(save\s+(?:it|that|this))\b/.test(t)) {
+    groups.add("workflow");
+    if (hasDocRef) groups.add("docs");
+    if (hasFileRef) groups.add("files");
+  }
+  if (/\b(undo\s+(?:it|that|this)|revert\s+(?:it|that|this))\b/.test(t)) {
+    if (hasOrgRef) groups.add("organize");
+    if (hasFileRef || !hasOrgRef) groups.add("files");
+    if (!hasOrgRef) groups.add("organize");
+  }
+  if (/\b(cancel\s+(?:that|it|this)(?:\s+(?:task|routine|workflow|reminder))?)\b/.test(t)) {
+    groups.add("core");
+    if (hasWfRef || /\b(routine|workflow)\b/.test(t)) groups.add("workflow");
+  }
+  if (/\b(same\s+folder)\b/.test(t)) {
+    if (hasWfRef) groups.add("workflow");
+    if (hasOrgRef) groups.add("organize");
+    if (!hasWfRef && !hasOrgRef) groups.add("files");
+  }
+
+  // Decide whether full core or minimal core is appropriate.
+  const hasDomainGroups = groups.size > 0;
+  const isSimpleTaskRead = /\b(list|show|what|any)\b/.test(t) && /\b(tasks?|todos?|reminders?)\b/.test(t) && !/\b(update|cancel|delete|complete|finish|change|move|reschedule)\b/.test(t);
+  const needsFullCore = !isSimpleTaskRead && (wantsTaskOrRemind || wantsMemory || wantsCalcOrTime || hasTaskRef || hasDomainGroups);
+  if (needsFullCore) {
+    groups.add("core");
+    addGroup(names, "core");
+  } else {
+    // Ordinary small-talk / quick read-only Q&A: keep compact minimal everyday tools (< 800 tokens).
+    for (const n of MINIMAL_CORE_TOOLS) names.add(n);
+  }
+
+  for (const g of groups) {
+    if (g !== "core") addGroup(names, g);
+  }
+
+  // Also ensure workflow creation stays available when the user asks to repeat a doc/org action.
+  if ((hasDocRef || hasOrgRef) && /\b(every|weekly|monthly|routine|automate|schedule)\b/.test(t)) {
+    addGroup(names, "workflow");
+  }
+
+  // Always preserve owner-installed extensions (custom tools, MCP tools, run_macro).
+  if (allRegisteredNames) {
+    for (const regName of allRegisteredNames) {
+      if (!KNOWN_GROUPED_TOOLS.has(regName) && !FLAGSHIP_TOOL_NAMES.has(regName)) {
+        names.add(regName);
+      }
+    }
+  }
+
+  return { names, groups, compactDescriptions: true };
+}

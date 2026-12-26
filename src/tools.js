@@ -2668,7 +2668,8 @@ export const TOOLS = [
       let dueLabel = "";
       if (typeof due === "string" && due.trim()) {
         const base = target.dueAt ? new Date(target.dueAt) : new Date();
-        const parsed = parseWhen(due, new Date()) || parseWhen(due, base);
+        const parsed = parseWhen(due, new Date(), { timeZone: config.timezone })
+          || parseWhen(due, base, { timeZone: config.timezone });
         if (!parsed) {
           return {
             ok: false,
@@ -2781,7 +2782,7 @@ export const TOOLS = [
       required: ["text", "when"],
     },
     async run({ text, when }, ctx = {}) {
-      const parsed = parseWhen(when);
+      const parsed = parseWhen(when, new Date(), { timeZone: config.timezone });
       if (!parsed) {
         return {
           ok: false,
@@ -3752,7 +3753,7 @@ if (isTrackerEnabled()) TOOLS.push(...TRACKER_TOOLS);
 export const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 /** Tool schemas in the shape both Ollama and OpenAI accept. */
-export function toolSchemas({ includeTool = null } = {}) {
+export function toolSchemas({ includeTool = null, compact = false, maxTokens = null } = {}) {
   // Derived from the map, not the array, so a tool registered at boot (an MCP
   // server, a user module) is offered to the model without touching this file.
   const clipOn = isClipboardEnabled();
@@ -3770,34 +3771,48 @@ export function toolSchemas({ includeTool = null } = {}) {
 
   // Adding tools must not make the default 8k context smaller than its own
   // system prompt plus the current turn. Keep full descriptions whenever they
-  // fit; otherwise shorten display/model prose only (never names, schemas,
-  // defaults or required fields) until there is room for the conversation.
-  const maxToolTokens = Math.max(1200, Number(config.numCtx) - Number(config.numPredict) - 1600);
+  // fit under the active token budget; when `compact: true` is passed by the
+  // router for tight local budgets, trim only verbose prose (never names,
+  // parameter keys, types, enums, defaults, or required fields).
+  const defaultMax = Math.max(1200, Number(config.numCtx) - Number(config.numPredict) - 1600);
+  const maxToolTokens = Number.isFinite(maxTokens) && maxTokens > 0
+    ? Number(maxTokens)
+    : (compact ? Math.min(1400, defaultMax) : defaultMax);
+  const compactPass = (list, cap) => list.map((schema) => {
+    const fn = schema.function;
+    const clip = (value) => {
+      if (typeof value !== "string") return value;
+      if (cap === 0) return "";
+      const firstSentence = value.split(/(?<=[.!?])\s+/)[0] || value;
+      const base = cap <= 96 ? firstSentence : value;
+      return base.length > cap ? `${base.slice(0, cap - 1)}…` : base;
+    };
+    const properties = {};
+    for (const [key, prop] of Object.entries(fn.parameters?.properties || {})) {
+      properties[key] = prop && typeof prop === "object" ? { ...prop, ...(prop.description ? { description: clip(prop.description) } : {}) } : prop;
+    }
+    return {
+      ...schema,
+      function: {
+        ...fn,
+        description: clip(fn.description),
+        parameters: fn.parameters ? { ...fn.parameters, properties } : fn.parameters,
+      },
+    };
+  });
+  if (compact && approxTokens(JSON.stringify(schemas)) > maxToolTokens) {
+    for (const cap of [96, 64, 40, 24, 0]) {
+      const next = compactPass(schemas, cap);
+      if (approxTokens(JSON.stringify(next)) <= maxToolTokens) return next;
+    }
+    return compactPass(schemas, 0);
+  }
   if (approxTokens(JSON.stringify(schemas)) <= maxToolTokens) return schemas;
   let lastCompact = schemas;
   for (const cap of [240, 200, 160, 120, 80, 48, 0]) {
-    const compact = schemas.map((schema) => {
-      const fn = schema.function;
-      const clip = (value) => {
-        if (typeof value !== "string") return value;
-        if (cap === 0) return "";
-        return value.length > cap ? `${value.slice(0, cap - 1)}…` : value;
-      };
-      const properties = {};
-      for (const [key, prop] of Object.entries(fn.parameters?.properties || {})) {
-        properties[key] = prop && typeof prop === "object" ? { ...prop, ...(prop.description ? { description: clip(prop.description) } : {}) } : prop;
-      }
-      return {
-        ...schema,
-        function: {
-          ...fn,
-          description: clip(fn.description),
-          parameters: fn.parameters ? { ...fn.parameters, properties } : fn.parameters,
-        },
-      };
-    });
-    lastCompact = compact;
-    if (approxTokens(JSON.stringify(compact)) <= maxToolTokens) return compact;
+    const next = compactPass(schemas, cap);
+    lastCompact = next;
+    if (approxTokens(JSON.stringify(next)) <= maxToolTokens) return next;
   }
   return lastCompact;
 }

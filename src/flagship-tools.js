@@ -9,7 +9,8 @@
  * user-facing summaries backed by independent verification receipts.
  */
 import { TOOL_MAP, DANGEROUS, registerTool } from "./tools.js";
-import { parseIndianAmount, formatInr, indianFinancialYearRange } from "./indian-context.js";
+import { parseIndianAmount, formatInr } from "./indian-context.js";
+import { resolveCalendarDateRange, stripDateRangeBoilerplate } from "./timezone.js";
 
 const strProp = (description) => ({ type: "string", description });
 const numProp = (description) => ({ type: "number", description });
@@ -78,47 +79,54 @@ export function buildFlagshipTools({
             query: strProp("Search query"),
             ext: strProp("Extension, e.g. .md"),
             days: numProp("Updated within N days"),
+            range: strProp("Calendar range: this week|last week|last seven days|this month|last month|previous financial year|since monday"),
             folderId: strProp("Folder ID"),
             limit: numProp("Max hits"),
           },
           required: ["query"],
         },
-        async run({ query, ext = "", days = 0, folderId = "", limit = 8 }) {
+        async run({ query, ext = "", days = 0, range = "", folderId = "", limit = 8 }) {
           const cleanQuery = String(query || "").trim();
           const numDays = Number(days) || 0;
           const extStr = String(ext || "");
-          if (!cleanQuery && !numDays && !extStr) {
+          const calRange = resolveCalendarDateRange(String(range || cleanQuery || ""), {
+            timeZone: defaultTimezone || undefined,
+          });
+          if (!cleanQuery && !numDays && !extStr && !calRange) {
             return { ok: false, output: "Provide a document search query or filter." };
           }
           const amount = parseIndianAmount(cleanQuery);
           const formattedAmount = amount !== null ? formatInr(amount) : "";
-          const fyOffset = /\b(last|previous|prior)\s+(?:financial|fiscal)\s+year|\blast\s+fy\b/i.test(cleanQuery)
-            ? -1
-            : /\b(this|current)\s+(?:financial|fiscal)\s+year|\bcurrent\s+fy\b/i.test(cleanQuery)
-              ? 0
-              : null;
-          const financialYear = fyOffset !== null ? indianFinancialYearRange(new Date(), { offsetYears: fyOffset }) : null;
+          const financialYear = calRange && (calRange.kind === "previous_financial_year" || calRange.kind === "current_financial_year")
+            ? { startIso: calRange.startDate, endIso: calRange.endDate, label: calRange.label }
+            : null;
+          const effectiveQuery = calRange && !range
+            ? stripDateRangeBoilerplate(cleanQuery)
+            : cleanQuery;
           const safeLimit = Math.max(1, Math.min(20, Number(limit) || 8));
           let result = await docLibrary.search({
-            query: cleanQuery,
+            query: effectiveQuery,
             ext: extStr,
-            days: numDays,
+            days: calRange ? 0 : numDays,
+            ...(calRange ? { startMs: calRange.startMs, endMs: calRange.endMs } : {}),
             folderId: String(folderId || ""),
             limit: safeLimit,
           });
           let hits = Array.isArray(result?.hits) ? result.hits : [];
-          let matchedVia = "query";
+          let matchedVia = calRange && !effectiveQuery ? "calendar_range" : "query";
           // Natural-language Indian amount fallback: e.g. "one lakh twenty thousand" -> search "1,20,000"
           if (!hits.length && amount !== null) {
             for (const candidate of [amount.toLocaleString("en-IN"), String(amount)]) {
               const alt = await docLibrary.search({
                 query: candidate,
                 ext: extStr,
-                days: numDays,
+                days: calRange ? 0 : numDays,
+                ...(calRange ? { startMs: calRange.startMs, endMs: calRange.endMs } : {}),
                 folderId: String(folderId || ""),
                 limit: safeLimit,
               });
               if (Array.isArray(alt?.hits) && alt.hits.length) {
+                result = alt;
                 hits = alt.hits;
                 matchedVia = "indian_amount";
                 break;
@@ -126,11 +134,11 @@ export function buildFlagshipTools({
             }
           }
           // Financial-year fallback: if query says "last/previous financial year", search the FY label (e.g. "FY 2025-26")
+          // across approved documents even if the file's mtime falls in the current filing window.
           if (!hits.length && financialYear) {
             const alt = await docLibrary.search({
               query: financialYear.label,
               ext: extStr,
-              days: numDays,
               folderId: String(folderId || ""),
               limit: safeLimit,
             });
@@ -142,13 +150,13 @@ export function buildFlagshipTools({
           }
           const contextNotes = [];
           if (amount !== null) contextNotes.push(`amount ${formattedAmount}`);
-          if (financialYear) contextNotes.push(`${financialYear.label} (${financialYear.startIso} to ${financialYear.endIso})`);
+          if (calRange) contextNotes.push(`${calRange.label} (${calRange.startDate} to ${calRange.endDate} ${calRange.timeZone})`);
           const noteText = contextNotes.length ? ` (Interpreted: ${contextNotes.join(", ")})` : "";
           if (!hits.length) {
             return {
               ok: true,
               output: `No matching documents found in approved folders for "${cleanQuery || "filter"}".${noteText}`,
-              data: { hits: [], count: 0, parsedAmount: amount, formattedAmount, financialYear, matchedVia },
+              data: { hits: [], count: 0, parsedAmount: amount, formattedAmount, financialYear, dateRange: calRange, matchedVia },
             };
           }
           const lines = hits.map((h, i) => {
@@ -161,7 +169,7 @@ export function buildFlagshipTools({
             ok: true,
             output: `Found ${hits.length} matching source(s)${noteText}:\n${lines.join("\n")}`,
             sources: hits.map((h) => ({ path: h.path, fileName: h.fileName, start: h.start, end: h.end })),
-            data: { hits, count: hits.length, parsedAmount: amount, formattedAmount, financialYear, matchedVia },
+            data: { hits, count: hits.length, parsedAmount: amount, formattedAmount, financialYear, dateRange: calRange, matchedVia },
           };
         },
       },
