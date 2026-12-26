@@ -33,25 +33,46 @@ export function ensureData() {
  * that parses back. A caller that gets either wrong fails here, loudly, instead
  * of writing something unexpected somewhere unexpected.
  */
-function atomicWrite(path, text) {
+const ensuredDirs = new Set();
+
+function atomicWrite(path, text, { validated = false } = {}) {
   const target = resolve(String(path));
   if (!isInside(resolve(DATA), target)) {
     throw new Error(`refusing to write outside the data directory: ${target}`);
   }
   if (typeof text !== "string") throw new TypeError("atomicWrite expects a string");
 
-  // Round-trip the payload when it claims to be JSON. Cheap, and it means a
-  // half-serialised object can never reach disk.
-  if (text.trimStart().startsWith("{") || text.trimStart().startsWith("[")) {
+  // Round-trip raw external payloads when they claim to be JSON. Internal
+  // callers that just ran JSON.stringify() pass { validated: true } to avoid
+  // re-parsing multi-megabyte strings on the main thread.
+  if (!validated && (text.trimStart().startsWith("{") || text.trimStart().startsWith("["))) {
     JSON.parse(text);
   }
 
-  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const dir = dirname(target);
+  if (!ensuredDirs.has(dir)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    ensuredDirs.add(dir);
+  }
   const tmp = `${target}.${process.pid}.tmp`;
-  try {
-    const fd = openSync(tmp, "w", 0o600);
+  const openTemp = () => {
     try {
-      try { fchmodSync(fd, 0o600); } catch { /* Windows ACLs handle user ownership */ }
+      return openSync(tmp, "w", 0o600);
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        ensuredDirs.add(dir);
+        return openSync(tmp, "w", 0o600);
+      }
+      throw err;
+    }
+  };
+  try {
+    const fd = openTemp();
+    try {
+      if (process.platform !== "win32") {
+        try { fchmodSync(fd, 0o600); } catch { /* filesystem ACLs handle user ownership */ }
+      }
       writeFileSync(fd, text, "utf8");
       // Without the fsync, a power cut between write and rename can leave a
       // zero-length file where a conversation used to be: the rename is durable,
@@ -97,8 +118,8 @@ function readCached(path, fallback) {
 }
 
 /** Called by every writer so the next reader sees what was just written. */
-function writeCached(path, value, text) {
-  atomicWrite(path, text);
+function writeCached(path, value, text, options = { validated: true }) {
+  atomicWrite(path, text, options);
   cache.set(path, value);
 }
 
@@ -784,7 +805,7 @@ export function loadReminders() {
 }
 
 function writeReminders(list) {
-  atomicWrite(REMINDERS_FILE, JSON.stringify(list.slice(-500), null, 2));
+  atomicWrite(REMINDERS_FILE, JSON.stringify(list.slice(-500)), { validated: true });
   return list;
 }
 
@@ -870,14 +891,25 @@ export function saveTask(task) {
   const i = tasks.findIndex((t) => t.id === task.id);
   if (i === -1) tasks.unshift(task);
   else tasks[i] = task;
-  atomicWrite(TASKS_FILE, JSON.stringify(tasks.slice(0, 100), null, 2));
+  atomicWrite(TASKS_FILE, JSON.stringify(tasks.slice(0, 100)), { validated: true });
   return task;
+}
+
+export function updateTask(id, mutator) {
+  const tasks = loadTasks();
+  const i = tasks.findIndex((t) => t.id === String(id));
+  if (i === -1) return null;
+  const next = mutator({ ...tasks[i] });
+  if (!next) return null;
+  tasks[i] = next;
+  atomicWrite(TASKS_FILE, JSON.stringify(tasks.slice(0, 100)), { validated: true });
+  return next;
 }
 
 export function deleteTask(id) {
   const tasks = loadTasks();
   const next = tasks.filter((t) => t.id !== id);
-  atomicWrite(TASKS_FILE, JSON.stringify(next, null, 2));
+  atomicWrite(TASKS_FILE, JSON.stringify(next), { validated: true });
   return tasks.length - next.length;
 }
 
@@ -916,7 +948,7 @@ export function loadDocumentLibrary() {
 }
 
 export function saveDocumentLibrary(state) {
-  atomicWrite(DOCUMENT_LIBRARY_FILE, JSON.stringify(state, null, 2));
+  atomicWrite(DOCUMENT_LIBRARY_FILE, JSON.stringify(state), { validated: true });
   return state;
 }
 
@@ -929,7 +961,7 @@ export function loadOrganizeState() {
 }
 
 export function saveOrganizeState(state) {
-  atomicWrite(FILE_ORGANIZE_FILE, JSON.stringify(state, null, 2));
+  atomicWrite(FILE_ORGANIZE_FILE, JSON.stringify(state), { validated: true });
   return state;
 }
 
@@ -942,7 +974,7 @@ export function loadWorkflowsState() {
 }
 
 export function saveWorkflowsState(state) {
-  atomicWrite(WORKFLOWS_FILE, JSON.stringify(state, null, 2));
+  atomicWrite(WORKFLOWS_FILE, JSON.stringify(state), { validated: true });
   return state;
 }
 
@@ -997,11 +1029,11 @@ export function appendFileJournal(entries) {
   const clean = (Array.isArray(entries) ? entries : [entries]).filter(validJournalEntry);
   if (!clean.length) return loadFileJournal();
   const next = [...loadFileJournal(), ...clean].slice(-JOURNAL_MAX_ENTRIES);
-  atomicWrite(FILE_JOURNAL, JSON.stringify(next, null, 2));
+  atomicWrite(FILE_JOURNAL, JSON.stringify(next), { validated: true });
   return next;
 }
 
-/** Patch one entry by id; refuses a patch that would make it unvalid. */
+/** Patch one entry by id; refuses a patch that would make it invalid. */
 export function updateFileJournalEntry(id, patch) {
   const list = loadFileJournal();
   const index = list.findIndex((entry) => entry.id === id);
@@ -1009,8 +1041,30 @@ export function updateFileJournalEntry(id, patch) {
   const merged = { ...list[index], ...(patch && typeof patch === "object" ? patch : {}) };
   if (!validJournalEntry(merged)) return null;
   list[index] = merged;
-  atomicWrite(FILE_JOURNAL, JSON.stringify(list, null, 2));
+  atomicWrite(FILE_JOURNAL, JSON.stringify(list), { validated: true });
   return merged;
+}
+
+/**
+ * Atomically patch multiple journal entries in a single fsynced write.
+ * If any targeted entry is missing or becomes invalid, nothing is written.
+ */
+export function updateFileJournalEntries(updates) {
+  if (!Array.isArray(updates) || updates.length === 0) return { ok: true, updated: [] };
+  const list = loadFileJournal();
+  const indexById = new Map(list.map((entry, idx) => [entry.id, idx]));
+  const staged = [];
+  for (const item of updates) {
+    if (!item || typeof item.id !== "string") return { ok: false, updated: [] };
+    const idx = indexById.get(item.id);
+    if (idx === undefined) return { ok: false, updated: [] };
+    const merged = { ...list[idx], ...(item.patch && typeof item.patch === "object" ? item.patch : {}) };
+    if (!validJournalEntry(merged)) return { ok: false, updated: [] };
+    staged.push({ idx, merged });
+  }
+  for (const { idx, merged } of staged) list[idx] = merged;
+  atomicWrite(FILE_JOURNAL, JSON.stringify(list), { validated: true });
+  return { ok: true, updated: staged.map((s) => s.merged) };
 }
 
 /* ─────────────────── saved style personas (not security policy) ───────── */
