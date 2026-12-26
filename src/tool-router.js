@@ -133,12 +133,12 @@ export function selectToolsForTurn({
 
   // 3. Domain intent detection (broad enough for natural paraphrases & short follow-ups).
   const wantsDocs = hasAttachments
-    ? /\b(approved folder|document library|compare|versions?|other documents?|my documents?|previous version|search)\b/.test(t)
-    : /\b(doc|docs|document|documents|proposal|proposals|report|reports|invoice|invoices|gst|pdf|pdfs|compare|comparison|diff|version|versions|previous version|budget|lakh|crore|financial year|fiscal year|summary|summarize|summarise|cite|citation|source|sources|clause|contract|policy|notes)\b/.test(t);
+    ? /\b(approved folder|document library|compare|versions?|other documents?|my documents?|previous version|search|which one|costs? more|cheaper|difference)\b/.test(t)
+    : /\b(doc|docs|document|documents|proposal|proposals|report|reports|invoice|invoices|gst|pdf|pdfs|compare|comparison|diff|version|versions|previous version|other document|budget|lakh|crore|financial year|fiscal year|summary|summarize|summarise|cite|citation|source|sources|clause|contract|policy|notes|which one|costs? more|cheaper|higher|lower|more expensive|difference between)\b/.test(t);
 
-  const wantsOrg = /\b(organize|organise|downloads|desktop|tidy|sort|group|batch|plan|preview|undo|revert|rollback|pdfs?|untouched|exclude|duplicates?|cleanup|clean up)\b/.test(t);
+  const wantsOrg = /\b(organize|organise|downloads|desktop|tidy|sort|group|batch|plan|preview|undo|revert|rollback|bring\s+back|put\s+back|just\s+moved|restore\s+(?:those|them|files?)|put\s+(?:those|them|these)\s+(?:somewhere|away|together|into)|leave\s+(?:those|these|the)\s+files?\s+alone|pdfs?|untouched|exclude|duplicates?|cleanup|clean up)\b/.test(t);
 
-  const wantsWf = /\b(workflow|workflows|routine|routines|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|weekday|weekend|morning|evening)|weekly|monthly|daily\s+at|schedule|scheduled|automate|automation|recur|recurring|save\s+(?:it|that|this|the\s+report|the\s+summary)|do\s+(?:this|that)\s+every)\b/.test(t);
+  const wantsWf = /\b(workflow|workflows|routine|routines|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|weekday|weekend|morning|evening)|weekly|monthly|daily\s+at|schedule|scheduled|automate|automation|automatically|on\s+its\s+own|happen\s+(?:automatically|every)|recur|recurring|save\s+(?:it|that|this|the\s+report|the\s+summary)|do\s+(?:this|that)\s+every|do\s+the\s+same\s+(?:thing|task|report)|repeat\s+(?:this|that))\b/.test(t);
 
   const wantsFiles = /\b(file|files|dir|directory|folders?|read\s+(?:file|the|this|my)|write\s+(?:file|to)|edit\s+(?:file|the|this)|save\s+(?:file|to|as)|open\s+(?:file|folder|dir|path)|rename|move\s+(?:file|path|the)|trash|delete\s+(?:file|path|the)|grep|search code|project|repo|recent changes|revert\s+(?:file|edit)|path|src\/|test\/|package\.json|\.js|\.ts|\.md|\.json|\.txt)\b/.test(t);
 

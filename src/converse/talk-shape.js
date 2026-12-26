@@ -20,7 +20,7 @@ const MAX_TALK_WORDS = 40;
 
 /** Verbs/nouns that mean "do something on this machine". */
 const ACT_RE =
-  /\b(remember|remind|reminder|task|todo|delete|remove|trash|move|rename|write|save|create|mkdir|touch|run|exec|shell|install|commit|push|pull|grep|open|send|email|slack|discord|matrix|whatsapp|telegram|clipboard|screenshot|schedule|calendar|search my|look in|list dir|read file|edit|refactor|implement|kill switch|approve)\b/i;
+  /\b(remember|remind|reminder|reminders|task|tasks|todo|todos|pending|due|overdue|upcoming|remaining|still\s+left|what(?:'s|\s+is)\s+left|delete|remove|trash|move|rename|write|save|create|mkdir|touch|run|exec|shell|install|commit|push|pull|grep|open|send|email|slack|discord|matrix|whatsapp|telegram|clipboard|screenshot|schedule|schedules|calendar|workflow|workflows|routine|routines|files?|folders?|documents?|docs|proposals?|invoices?|reports?|search my|look in|list dir|read file|edit|refactor|implement|kill switch|approve|undo|revert|organize|organise|costs?\s+more|previous\s+version|my\s+latest)\b/i;
 
 /** Closed question/explanation shapes. Not "what files" — that has ACT_RE. */
 const TALK_RE =
