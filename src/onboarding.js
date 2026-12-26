@@ -6,11 +6,14 @@
  * unavailable probes return null/"unknown", never fabricated numbers.
  */
 import { existsSync, statfsSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import os from "node:os";
 import { join } from "node:path";
 import { recommendOllamaModel } from "./model-choice.js";
 import { resolveStream } from "./voice/stream.js";
+
+const execFileAsync = promisify(execFile);
 
 export const ONBOARDING_STEPS = Object.freeze([
   { id: "welcome", title: "Welcome", optional: false },
@@ -194,22 +197,28 @@ function getFreeDiskBytes(targetPath) {
 }
 
 let cachedGpuInfo = null;
-function detectGpuBestEffort() {
+let gpuProbeInFlight = null;
+async function detectGpuBestEffort() {
   if (cachedGpuInfo) return cachedGpuInfo;
   if (process.platform === "win32") {
-    try {
-      const out = execFileSync(
+    if (!gpuProbeInFlight) {
+      gpuProbeInFlight = execFileAsync(
         "powershell",
         ["-NoProfile", "-Command", "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"],
-        { encoding: "utf8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
-      const names = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      cachedGpuInfo = names.length ? { detected: true, names } : { detected: false, names: [] };
-      return cachedGpuInfo;
-    } catch {
-      cachedGpuInfo = { detected: false, names: [], note: "GPU probe unavailable" };
-      return cachedGpuInfo;
+        { encoding: "utf8", timeout: 4000, windowsHide: true },
+      )
+        .then(({ stdout }) => {
+          const names = String(stdout || "").trim().split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          cachedGpuInfo = names.length ? { detected: true, names } : { detected: false, names: [] };
+          return cachedGpuInfo;
+        })
+        .catch(() => {
+          cachedGpuInfo = { detected: false, names: [], note: "GPU probe unavailable" };
+          return cachedGpuInfo;
+        })
+        .finally(() => { gpuProbeInFlight = null; });
     }
+    return gpuProbeInFlight;
   }
   cachedGpuInfo = { detected: false, names: [], note: "GPU probe runs automatically on Windows 10/11." };
   return cachedGpuInfo;
@@ -250,14 +259,14 @@ export async function probeOllama(ollamaHost = "http://127.0.0.1:11434") {
   }
 }
 
-export async function collectSystemDiagnostics({ config, calibration, rootDir }) {
+export async function collectSystemDiagnostics({ config, calibration, rootDir, includeGpu = true }) {
   const totalMemBytes = os.totalmem();
   const freeMemBytes = os.freemem();
   const freeDiskBytes = getFreeDiskBytes(config.dataDir || rootDir);
   const cpus = os.cpus();
   const recommendation = recommendOllamaModel({ totalMemBytes, freeDiskBytes });
   const ollama = await probeOllama(config.llm?.ollamaUrl || config.ollamaUrl || "http://127.0.0.1:11434");
-  const gpu = detectGpuBestEffort();
+  const gpu = includeGpu ? await detectGpuBestEffort() : (cachedGpuInfo || { detected: false, names: [], skipped: true });
   const voice = detectVoiceProviders({ config, calibration, rootDir });
 
   return {

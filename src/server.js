@@ -1374,6 +1374,7 @@ async function handleApi(req, res, url) {
       config,
       calibration: loadVoiceCalibration(),
       rootDir: ROOT,
+      includeGpu: false,
     });
     const onboarding = loadOnboardingState() || defaultOnboardingState();
     const calibration = loadVoiceCalibration();
