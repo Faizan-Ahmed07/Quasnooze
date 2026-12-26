@@ -50,12 +50,23 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             "$PW_DIR/node_modules/.bin/playwright-core" install-deps chromium
           fi
-          echo "PLAYWRIGHT_DIR=$PW_DIR/node_modules/playwright-core" >> "$GITHUB_ENV"
+          PW_MOD="$PW_DIR/node_modules/playwright-core"
+          if command -v cygpath >/dev/null 2>&1; then
+            PW_MOD="$(cygpath -m "$PW_MOD")"
+          fi
+          echo "PLAYWRIGHT_DIR=$PW_MOD" >> "$GITHUB_ENV"
 
       - name: Run application-level endurance test
+        shell: bash
         env:
           ENDURANCE_DURATION: ${{ inputs.duration }}
-        run: node scripts/endurance-app.js --duration="$ENDURANCE_DURATION"
+        run: |
+          if [ -z "$ENDURANCE_DURATION" ]; then
+            echo "ERROR: ENDURANCE_DURATION is empty. Refusing to fall back to a shorter duration." >&2
+            exit 1
+          fi
+          echo "Starting endurance test with requested duration: $ENDURANCE_DURATION on $RUNNER_OS"
+          node scripts/endurance-app.js --duration="$ENDURANCE_DURATION"
 
       - name: Upload endurance report artifact
         if: always()

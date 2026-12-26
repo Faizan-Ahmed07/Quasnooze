@@ -874,7 +874,7 @@ async function handleApi(req, res, url) {
     if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._:/@+-]{0,199}$/.test(model)) {
       return json(res, 400, { error: "Invalid model name." });
     }
-    const ollamaBase = String(config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const ollamaBase = String(config.llm?.ollamaUrl || config.ollamaUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
     let parsed;
     try { parsed = new URL(ollamaBase); } catch { return json(res, 400, { error: "Invalid OLLAMA_HOST URL." }); }
     if (!["127.0.0.1", "localhost", "::1"].includes(parsed.hostname)) {
@@ -1497,6 +1497,9 @@ async function handleApi(req, res, url) {
       uptimeSec: Math.round(process.uptime() * 10) / 10,
       rssMb: Math.round((mem.rss / 1048576) * 100) / 100,
       heapUsedMb: Math.round((mem.heapUsed / 1048576) * 100) / 100,
+      heapTotalMb: Math.round((mem.heapTotal / 1048576) * 100) / 100,
+      externalMb: Math.round((mem.external / 1048576) * 100) / 100,
+      arrayBuffersMb: Math.round(((mem.arrayBuffers || 0) / 1048576) * 100) / 100,
       cpuUserMs: Math.round(cpuDelta.user / 1000),
       cpuSystemMs: Math.round(cpuDelta.system / 1000),
       eventLoopP50Ms: Math.round((backendLoopDelay.percentile(50) / 1e6) * 100) / 100,
