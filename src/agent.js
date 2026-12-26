@@ -27,7 +27,7 @@ import { validateCitations, renderSourceBlock } from "./citations.js";
 import { classifyCommand, classifySystemControl, classifyToolAction, describeTier, detectCommitProposal, READ as TIER_READ, BLOCKED as TIER_BLOCKED } from "./risk.js";
 import { POLICY_DECISIONS, resolveHarnessPipeline } from "./harness/events.js";
 import { TOOL_MAP, DANGEROUS, toolSchemas, SafePathError, screenCommand, isClipboardEnabled, isTrackerEnabled, TRACKER_TOOL_NAMES, withWorkspaceRoots, activeWorkspaceRoots, isWorkspaceScoped } from "./tools.js";
-import { FLAGSHIP_TOOL_NAMES, selectFlagshipToolNames } from "./flagship-tools.js";
+import { selectToolsForTurn } from "./tool-router.js";
 import { inspectCodingRepo, createCodingWorktree, codingSession, bindCodingSession, releaseCodingSession } from "./agent/worktree.js";
 import { mintWriteApproval } from "./tracker/adapter.js";
 import { loadSession, appendMessage, loadMemory, loadReferents, recordReferents, onSessionDeleted } from "./store.js";
@@ -1174,9 +1174,19 @@ async function runAgentTurn({
           // provider stream itself, not just our reading of it (issue #169).
           ...(signal ? { signal } : {}),
           tools: talkOnly ? [] : (() => {
-            const selectedFlagship = selectFlagshipToolNames(text, sessionId ? loadReferents(sessionId) : null, { hasAttachments: attachments.length > 0 });
+            const referents = sessionId ? loadReferents(sessionId) : null;
+            const executedTools = trace.map((t) => t.tool).filter(Boolean);
+            const route = selectToolsForTurn({
+              text,
+              referents,
+              hasAttachments: attachments.length > 0,
+              executedTools,
+              allRegisteredNames: [...TOOL_MAP.keys()],
+            });
             return toolSchemas({
-              includeTool: (name) => !FLAGSHIP_TOOL_NAMES.has(name) || selectedFlagship.has(name),
+              includeTool: (name) => route.names.has(name),
+              compact: route.compactDescriptions,
+              maxTokens: 1450,
             });
           })(),
           ...(pinnedSkillMessage ? { mustKeep: [pinnedSkillMessage] } : {}),
