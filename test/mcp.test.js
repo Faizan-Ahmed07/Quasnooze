@@ -310,8 +310,9 @@ test("mcp: a third-party tool is offered to the model over HTTP", async () => {
 
     const tools = (seen[0]?.tools || []).map((t) => t.function?.name);
     assert.ok(tools.includes("mcp__fake__add"), `MCP tool missing from the model's tool list: ${tools.join(", ")}`);
-    // And the built-ins are still there.
-    assert.ok(tools.includes("shell") && tools.includes("read_file"));
+    // Core everyday built-ins remain available while unused heavy groups (shell/read_file) are progressively routed out.
+    assert.ok(tools.includes("add_task") && tools.includes("remind"), `Core built-ins missing: ${tools.join(", ")}`);
+    assert.ok(!tools.includes("shell") && !tools.includes("read_file"), "Unused heavy schemas should not bloat a general 'what can you do' turn");
     // The schema came from the server, not from us.
     const add = seen[0].tools.find((t) => t.function.name === "mcp__fake__add").function;
     assert.deepEqual(add.parameters.required, ["a", "b"]);

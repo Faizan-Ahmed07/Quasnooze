@@ -264,17 +264,20 @@ test("Phase 12.5 Step 3: actual scheduled workflow execution with injectable clo
     assert.equal(wfReport.nextRunAt, fri1700Ist.toISOString());
 
     // Before due time -> nothing runs
+    const fri1File = join(reportsDir, "friday-digest-2026-10-30-1700.md");
+    const fri2File = join(reportsDir, "friday-digest-2026-11-06-1700.md");
     assert.equal((await engine.runDueWorkflows({ now: fri1659Ist })).length, 0);
-    assert.equal(existsSync(join(reportsDir, "friday-digest.md")), false);
+    assert.equal(existsSync(fri1File), false);
 
-    // At due time -> runs, verifies report on disk, advances nextRunAt to next Friday
+    // At due time -> runs, verifies occurrence-specific report on disk, advances nextRunAt to next Friday
     const atDue = await engine.runDueWorkflows({ now: fri1700Ist });
     assert.equal(atDue.length, 1);
     assert.equal(atDue[0].workflowId, wfReport.id);
     assert.equal(atDue[0].status, "VERIFIED");
     assert.equal(atDue[0].verified, true);
-    assert.equal(existsSync(join(reportsDir, "friday-digest.md")), true);
-    assert.match(readFileSync(join(reportsDir, "friday-digest.md"), "utf8"), /notes\.md/);
+    assert.equal(existsSync(fri1File), true);
+    const fri1Bytes = readFileSync(fri1File);
+    assert.match(fri1Bytes.toString("utf8"), /notes\.md/);
 
     // Repeat tick 5 min later -> MUST NOT execute a second time
     const repeat = await engine.runDueWorkflows({ now: fri1705Ist });
@@ -287,19 +290,17 @@ test("Phase 12.5 Step 3: actual scheduled workflow execution with injectable clo
     assert.equal(dupRes[0].status, "duplicate");
     assert.equal(dupRes[0].skipped, true);
 
-    // Simulate restart before next Friday & add a read-only weekly workflow to confirm consecutive Fridays
+    // Simulate restart before next Friday & run THE SAME report-producing workflow (wfReport)
+    const stateBeforeFri2 = store.loadState();
+    stateBeforeFri2.workflows.find((w) => w.id === wfReport.id).nextRunAt = nextFri1700Ist.toISOString();
+    store.saveState(stateBeforeFri2);
     engine = makeEngine();
-    const wfWeeklyRead = engine.createWorkflow({
-      name: "Weekly Tasks",
-      trigger: { kind: "weekly", day: 5, minuteOfDay: 1020, timezone: "Asia/Kolkata", label: "weekly on fri at 17:00 Asia/Kolkata" },
-      steps: [
-        { id: "s1", action: "tasks.list", args: {} },
-        { id: "s2", action: "summary.build", args: { title: "Tasks" } },
-      ],
-      enabled: true,
-    }, { nowMs: thuMorning });
-    assert.equal((await engine.runDueWorkflows({ now: fri1700Ist })).find((o) => o.workflowId === wfWeeklyRead.id).status, "VERIFIED");
-    assert.equal((await engine.runDueWorkflows({ now: nextFri1700Ist })).find((o) => o.workflowId === wfWeeklyRead.id).status, "VERIFIED");
+    const fri2Out = await engine.runDueWorkflows({ now: nextFri1700Ist });
+    const fri2Rec = fri2Out.find((o) => o.workflowId === wfReport.id);
+    assert.equal(fri2Rec.status, "VERIFIED");
+    assert.equal(fri2Rec.verified, true);
+    assert.equal(existsSync(fri2File), true);
+    assert.deepEqual(readFileSync(fri1File), fri1Bytes, "Friday 1 report must stay byte-identical after Friday 2");
 
     // C) Pending approval gate pauses and never duplicates
     const wfApproval = engine.createWorkflow({
@@ -345,6 +346,7 @@ test("Phase 12.5 Step 3: actual scheduled workflow execution with injectable clo
     const revOut = await engine.runDueWorkflows({ now: new Date("2026-10-30T11:00:00.000Z") });
     assert.equal(revOut.find((o) => o.workflowId === wfRevoked.id).verified, false);
     assert.equal(existsSync(join(reportsDir, "revoked.md")), false);
+    assert.equal(existsSync(join(reportsDir, "revoked-2026-10-30-1100.md")), false);
 
     // F) Previous interrupted execution -> reconciled to RECOVERY_REQUIRED, refused automatic replay
     const wfRec = engine.createWorkflow({
