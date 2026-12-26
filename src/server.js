@@ -17,6 +17,7 @@ import { createBetaFeedbackStore, FEEDBACK_CATEGORIES, EXCLUDED_BY_DEFAULT } fro
 import { createBetaMetricsStore } from "./beta-metrics.js";
 import { createBetaDemoManager } from "./beta-demo.js";
 import { createBetaFlagshipDemo } from "./beta-flagship.js";
+import { registerFlagshipTools } from "./flagship-tools.js";
 import { spawnSync } from "node:child_process";
 import { ROOT } from "./config.js";
 /**
@@ -79,6 +80,7 @@ const workflowStudio = createWorkflowEngine({
     },
   },
 });
+registerFlagshipTools({ docLibrary, fileOrganizer, workflowStudio });
 const betaFeedback = createBetaFeedbackStore(config.dataDir);
 const betaMetrics = createBetaMetricsStore(config.dataDir);
 const betaDemo = createBetaDemoManager({

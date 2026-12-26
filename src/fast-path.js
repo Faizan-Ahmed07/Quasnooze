@@ -26,6 +26,8 @@ export const FAST_TOOLS = new Set([
   "remember",
   "add_task",
   "remind",
+  "list_tasks",
+  "list_reminders",
 ]);
 
 /** A fast turn is one clause, not an essay. */
@@ -99,19 +101,49 @@ const PERCENT_OF = /^(?:what(?:'s| is)\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\
 const ARITHMETIC = /^(?:calculate|compute|what(?:'s| is)|how much is)\s+([\d(][\d\s+\-*/^%().]*)$/i;
 const REMEMBER = /^(?:remember(?: that)?|note that|make a note that|keep in mind that)\s+(\S.{2,199})$/i;
 const ADD_TASK = /^(?:add (?:a )?task(?: to)?|add to (?:my )?(?:task list|to-?do list)|new task)(?:\s*[:,-])?\s+(\S.{2,199})$/i;
+const LIST_TASKS = /^(?:list|show|what are)(?: me)? my (?:open )?(?:tasks|to-?dos?|to-?do list)$/i;
+const LIST_REMINDERS = /^(?:list|show|what are)(?: me)? my (?:pending |upcoming )?reminders$/i;
 const REMIND_PREFIX = /^remind me (?:to|about)\s+/i;
-const REMIND_WHEN = /^(?:in\s+\d+(?:\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?))|at\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?|tomorrow(?:\s+at\s+\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)?|tonight|today\s+at\s+\S+|on\s+\d{4}-\d{2}-\d{2}(?:\s+\S+)?)$/i;
+const REMIND_TIME_PART = "(?:\\d{1,2}(?::\\d{2})?(?:\\s*(?:am|pm))?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|midnight)";
+const REMIND_DAY_PART = "(?:\\s+(?:morning|afternoon|evening|night))";
+const REMIND_WEEKDAY = "(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)";
+const REMIND_WHEN = new RegExp(
+  `^(?:in\\s+(?:half\\s+an\\s+hour|an\\s+hour|(?:\\d+|one|two|three|four|five|six|ten|fifteen|twenty|thirty)\\s*(?:seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?))` +
+  `|at\\s+${REMIND_TIME_PART}` +
+  `|day\\s+after\\s+tomorrow${REMIND_DAY_PART}?(?:\\s+at\\s+${REMIND_TIME_PART})?` +
+  `|tomorrow${REMIND_DAY_PART}?(?:\\s+at\\s+${REMIND_TIME_PART})?` +
+  `|(?:next|this|on)\\s+${REMIND_WEEKDAY}${REMIND_DAY_PART}?(?:\\s+at\\s+${REMIND_TIME_PART})?` +
+  `|tonight(?:\\s+at\\s+${REMIND_TIME_PART})?` +
+  `|today\\s+at\\s+\\S+` +
+  `|on\\s+\\d{4}-\\d{2}-\\d{2}(?:\\s+\\S+)?)$`,
+  "i",
+);
 
 function matchRemind(cleaned) {
   const prefix = REMIND_PREFIX.exec(cleaned);
-  if (!prefix) return null;
-  const rest = cleaned.slice(prefix[0].length);
-  const limit = Math.min(140, rest.length - 1);
-  for (let idx = 2; idx <= limit; idx += 1) {
-    if (rest[idx] !== " ") continue;
-    const when = rest.slice(idx + 1);
-    if (REMIND_WHEN.test(when)) {
-      return { text: rest.slice(0, idx).trim(), when: when.trim() };
+  if (prefix) {
+    const rest = cleaned.slice(prefix[0].length);
+    const limit = Math.min(140, rest.length - 1);
+    for (let idx = 2; idx <= limit; idx += 1) {
+      if (rest[idx] !== " ") continue;
+      const when = rest.slice(idx + 1);
+      if (REMIND_WHEN.test(when)) {
+        return { text: rest.slice(0, idx).trim(), when: when.trim() };
+      }
+    }
+    return null;
+  }
+  // Alternate natural order: "remind me tomorrow evening at six to call Priya"
+  const leadPrefix = /^remind me\s+/i.exec(cleaned);
+  if (leadPrefix) {
+    const rest = cleaned.slice(leadPrefix[0].length);
+    const split = /\s+(?:to|about)\s+/i.exec(rest);
+    if (split) {
+      const when = rest.slice(0, split.index).trim();
+      const text = rest.slice(split.index + split[0].length).trim();
+      if (text.length >= 2 && REMIND_WHEN.test(when)) {
+        return { text, when };
+      }
     }
   }
   return null;
@@ -131,6 +163,9 @@ export function matchFastIntent(text, { attachments = [] } = {}) {
   for (const form of TIME_FORMS) {
     if (form.test(cleaned)) return { name: "time_now", args: {}, why: "clock" };
   }
+
+  if (LIST_TASKS.test(cleaned)) return { name: "list_tasks", args: {}, why: "list tasks" };
+  if (LIST_REMINDERS.test(cleaned)) return { name: "list_reminders", args: {}, why: "list reminders" };
 
   const percent = cleaned.match(PERCENT_OF);
   if (percent) {
