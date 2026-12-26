@@ -79,7 +79,6 @@ const LIST_ONLY_TOOLS = new Set([
   "recall",
   "docs_search",
   "docs_compare",
-  "docs_ask",
   "organize_list_folders",
   "workflow_list",
 ]);
@@ -208,6 +207,10 @@ export function extractTarget(name, args = {}, result = {}, { ok = Boolean(resul
       const target = args?.rightPath || args?.leftPath || "";
       return target ? { target: String(target), summary: `docs_compare: ${args?.leftPath || ""} vs ${args?.rightPath || ""}` } : null;
     }
+    case "docs_ask": {
+      const first = result?.sources?.[0]?.path || result?.sources?.[0]?.title || args?.question;
+      return first ? { target: String(first), summary: `docs_ask: ${first}` } : null;
+    }
     case "organize_plan": {
       const planId = result?.data?.planId;
       return planId ? { target: String(planId), summary: `organize_plan: ${planId}` } : null;
@@ -216,9 +219,17 @@ export function extractTarget(name, args = {}, result = {}, { ok = Boolean(resul
       const batchId = result?.data?.batchId;
       return batchId ? { target: String(batchId), summary: `organize_execute: ${batchId}` } : null;
     }
+    case "organize_undo": {
+      const batchId = args?.batchId || result?.data?.batchId;
+      return batchId ? { target: String(batchId), summary: `organize_undo: ${batchId}` } : null;
+    }
     case "workflow_create": {
       const id = result?.data?.workflowId;
       return id ? { target: String(id), summary: `workflow_create: ${id}` } : null;
+    }
+    case "workflow_run": {
+      const id = args?.workflowId || result?.data?.workflowId;
+      return id ? { target: String(id), summary: `workflow_run: ${id}` } : null;
     }
     case "remind": {
       const label = args?.text ?? args?.message;
