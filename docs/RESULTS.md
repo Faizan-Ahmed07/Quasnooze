@@ -6,8 +6,8 @@
 > test fails — the speech and retrieval baselines are compared byte-for-byte
 > against their runners.
 
-Measured 5 November 2026; re-verified 26 December 2026 (full suite and every evaluator re-run). The current headline test-suite count is **1469 tests, 1469 passed, 0 failed**
-(`node --test`, ~30 s, 106 test files; the project requires Node ≥ 22 — see `package.json`).
+Measured 5 November 2026; re-verified 26 December 2026 (full suite and every evaluator re-run). The current headline test-suite count is **1473 tests, 1473 passed, 0 failed**
+(`node --test`, ~30 s, 129 test files; the project requires Node ≥ 22 — see `package.json`).
 Earlier measurements are retained below as historical evidence, not current totals.
 
 ## 1. Headline results
@@ -23,7 +23,7 @@ Earlier measurements are retained below as historical evidence, not current tota
 | 7 | Retrieval Recall@1 / Recall@5, MRR@5; no-answer | **0.93 / 1.00, 1.00; 3/3 empty, 0 false positives** (coverage gate) | 7 answerable + 3 no-answer queries | `node scripts/evaluate-retrieval.js` | [RETRIEVAL-BASELINE-V1.md](RETRIEVAL-BASELINE-V1.md) |
 | 8 | Speech command accuracy (synthetic text hypotheses) | **79.2% overall, 9.7% WER** (digit-group joining: numbers-names 60% → 70%) | 48 utterances | `node scripts/evaluate-speech.js` (`npm run speech`) | [SPEECH-BASELINE-V1.md](SPEECH-BASELINE-V1.md) |
 | 9 | Physical-microphone acceptance (Windows host) | **withheld — not yet run on hardware** | 0 spoken trials | `node scripts/evaluate-voice-hardware.js` (`npm run speech:hardware`) | [VOICE-HARDWARE-V1.md](VOICE-HARDWARE-V1.md) |
-| 10 | Full regression suite | **1469/1469 passed** | 128 test files | `node --test --test-concurrency=4` | §4 below |
+| 10 | Full regression suite | **1473/1473 passed** | 129 test files | `node --test --test-concurrency=4` | §4 below |
 
 ## 2. Speech, by condition — including where it is worst
 
@@ -72,7 +72,7 @@ quoted next to the synthetic ones above, never instead of them.
 
 ```bash
 git clone https://github.com/Quasynvo/Quasnooze.git && cd Quasnooze
-node --test --test-concurrency=4        # 1469 tests
+node --test --test-concurrency=4        # 1473 tests
 node scripts/fast-path-eval.js          # rows 1–2
 node scripts/evaluate-conversation.js   # row 4 (runs in well under a minute)
 node scripts/evaluate-retrieval.js      # row 7
@@ -94,3 +94,17 @@ npm run health                          # environment + baseline freshness
 - Latency figures are single-machine, no-model-installed harness numbers.
   They bound the deterministic path; they say nothing about model latency
   on your hardware.
+
+## 6. Two-hour Windows endurance evidence (commit `6adc96b`)
+
+Closed investigation from GitHub Actions run **`51976233133`** (artifact **`17927898419`**, tested commit **`6adc96b`** — predating Phases 12–13):
+
+- **Duration & throughput:** `7,200.435` s actual (2 h target), **`11,698`** completed cycles, **`0`** unexpected errors, single backend PID, **`9/9`** acceptance checks passed.
+- **Workload coverage:** `2,340` Chromium page visits, `3,900` reminder operations, `1,950` document indexing cycles, `1,950` organizer previews, `1,463` verified approval rejections.
+- **Latency:** overall median `50.22 ms`, overall P95 `321.24 ms`, browser navigation P95 `165.17 ms`.
+- **Steady-state memory trends (`119` snapshots; `102` after 15% warm-up exclusion):**
+  - Backend RSS: OLS `+0.031 MB/min`, Theil–Sen `+0.031 MB/min`, `R² = 0.018` (`77.35 → 77.92 → 79.69 MB`).
+  - JS heap: OLS `+0.031 MB/min`, Theil–Sen `+0.034 MB/min`, `R² = 0.014` (`29.71 → 30.26 → 31.85 MB`).
+  - External memory: OLS `−0.001 MB/min`; temporary storage stabilized at `1.38 MB`; avg active handles `11.03 → 10.88 → 11.59`.
+- **Scope limits:** These measurements establish a baseline for commit `6adc96b` only. They do **not** validate live Ollama (`qwen3:4b`), native Windows companion memory, physical microphone input, or later Phases 12–13 changes.
+
