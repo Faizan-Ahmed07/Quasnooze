@@ -1012,6 +1012,106 @@ async function runAgentTurn({
   // event the panel renders immediately, so the echo precedes the action
   // regardless of what the model chooses to write.
   const pendingClarification = takePendingClarification(sessionId);
+  if (pendingClarification?.kind === "dst_ambiguous") {
+    const rawReply = String(text || "").trim().toLowerCase();
+    if (/^(?:cancel|never ?mind|stop|abort|forget it|no|none)\b/.test(rawReply)) {
+      const msg = "Okay — I did not schedule anything.";
+      onEvent({
+        type: "clarification",
+        phase: "cancelled",
+        tool: pendingClarification.tool,
+        question: pendingClarification.question,
+        options: pendingClarification.options,
+        answer: text,
+      });
+      onEvent({ type: "delta", text: msg });
+      onEvent({ type: "done", text: msg, trace: [], tokens: 0, interrupted: false });
+      appendMessage(sessionId, { role: "user", content: text });
+      appendMessage(sessionId, { role: "assistant", content: msg });
+      return {
+        text: msg,
+        trace: [],
+        tokens: 0,
+        rounds: 0,
+        interrupted: false,
+        brainFailed: false,
+        clarificationCancelled: true,
+      };
+    }
+    const pick = /\b(second|2nd|two|2|later|after|standard|est|gmt-5|utc-5)\b/.test(rawReply)
+      ? "second"
+      : /\b(first|1st|one|1|earlier|before|daylight|edt|gmt-4|utc-4)\b/.test(rawReply)
+        ? "first"
+        : null;
+    if (!pick) {
+      // Re-arm once so the user can answer clearly without creating any record or duplicate.
+      pendingClarifications.set(sessionId, { ...pendingClarification, askedAt: Date.now() });
+      const reask = `${pendingClarification.question} Please reply "first" or "second" (or "cancel").`;
+      onEvent({
+        type: "clarification",
+        phase: "asked",
+        tool: pendingClarification.tool,
+        question: reask,
+        options: pendingClarification.options,
+      });
+      onEvent({ type: "delta", text: reask });
+      onEvent({ type: "done", text: reask, trace: [], tokens: 0, interrupted: false });
+      appendMessage(sessionId, { role: "user", content: text });
+      appendMessage(sessionId, { role: "assistant", content: reask });
+      return {
+        text: reask,
+        trace: [],
+        tokens: 0,
+        rounds: 0,
+        interrupted: false,
+        brainFailed: false,
+        needsClarification: true,
+      };
+    }
+    const chosenOpt = pendingClarification.options.find((o) => o.label === pick);
+    const tool = TOOL_MAP.get(pendingClarification.tool);
+    if (!tool || !chosenOpt) {
+      const msg = "I could not complete that clarification because the pending time is no longer available.";
+      onEvent({ type: "delta", text: msg });
+      onEvent({ type: "done", text: msg, trace: [], tokens: 0, interrupted: false });
+      appendMessage(sessionId, { role: "user", content: text });
+      appendMessage(sessionId, { role: "assistant", content: msg });
+      return { text: msg, trace: [], tokens: 0, rounds: 0, interrupted: false, brainFailed: false };
+    }
+    const execArgs = { ...pendingClarification.args, occurrence: pick };
+    const result = await tool.run(execArgs, { channel, target, sessionId });
+    const traceEntry = sanitizeTraceEntry({
+      tool: tool.name,
+      args: execArgs,
+      ok: Boolean(result?.ok),
+      output: String(result?.output || "").slice(0, 400),
+      clarificationResolution: pick,
+    });
+    const outText = String(result?.output || (result?.ok ? `Saved for ${chosenOpt.display}.` : "Could not save."));
+    onEvent({
+      type: "clarification",
+      phase: "resolved",
+      tool: tool.name,
+      question: pendingClarification.question,
+      options: pendingClarification.options,
+      answer: text,
+      index: pick === "first" ? 0 : 1,
+      chosen: chosenOpt.display,
+    });
+    onEvent({ type: "tool_done", name: tool.name, ok: Boolean(result?.ok), preview: outText.slice(0, 300) });
+    onEvent({ type: "delta", text: outText });
+    onEvent({ type: "done", text: outText, trace: [traceEntry], tokens: 0, interrupted: false });
+    appendMessage(sessionId, { role: "user", content: text });
+    appendMessage(sessionId, { role: "assistant", content: outText });
+    return {
+      text: outText,
+      trace: [traceEntry],
+      tokens: 0,
+      rounds: 0,
+      interrupted: false,
+      brainFailed: false,
+    };
+  }
   const clarificationResolved = Boolean(pendingClarification);
   let clarificationContext = null;
   if (pendingClarification) {
@@ -1807,6 +1907,29 @@ async function runAgentTurn({
         : kept;
 
       const effectiveOk = Boolean(result.ok) && verification?.status !== VERIFY_CONTRADICTED;
+      if (result?.clarification?.kind === "dst_ambiguous") {
+        pendingClarifications.set(sessionId, {
+          ...result.clarification,
+          question: String(result.output || "That time occurs twice. Do you mean the first or the second?"),
+          askedAt: Date.now(),
+        });
+        clarificationAsked = true;
+        clarificationStop = {
+          question: String(result.output || ""),
+          options: result.clarification.options.map((o) => `${o.label}: ${o.display}`),
+          tool: tool.name,
+        };
+        onEvent({
+          type: "clarification",
+          phase: "asked",
+          tool: tool.name,
+          question: String(result.output || ""),
+          options: result.clarification.options,
+        });
+        messages.push({ role: "tool", name: call.name, toolCallId: call.id, content: String(result.output || "") });
+        traceCall(call, sanitizeTraceEntry({ tool: tool.name, args: call.arguments, ok: false, output: String(result.output || "").slice(0, 400), reason: "dst_clarification" }));
+        break;
+      }
       if (effectiveOk) {
         const numericReadback = recordNumericConfirmation({ sessionId, tool: tool.name, args: call.arguments, result });
         if (numericReadback) numericReadbacks.push(numericReadback);

@@ -26,7 +26,8 @@ import {
   addReminder, loadReminders, updateReminder, pendingReminders, removeReminder,
   loadFileJournal, appendFileJournal, updateFileJournalEntry,
 } from "./store.js";
-import { parseWhen, humaniseDuration, formatClock } from "./timeparse.js";
+import { parseWhen, humaniseDuration, formatClock, formatClockWithOffset, detectDstGap } from "./timeparse.js";
+import { zonedWallParts, zonedWallToUtcDetailed } from "./timezone.js";
 import { addSchedule, listSchedules, deleteSchedule } from "./schedules.js";
 import { FRESH_APPROVAL_TOOLS, SESSION_GRANTABLE_SYSTEM_CONTROL } from "./risk.js";
 import { isWithin, isProtectedPath, looksAbsolute } from "./path-containment.js";
@@ -2646,10 +2647,11 @@ export const TOOLS = [
         match: stringProp("Title substring or ID"),
         title: stringProp("New title"),
         due: stringProp("Due phrase (e.g. 'Friday', '4 PM')"),
+        occurrence: { type: "string", enum: ["first", "second"], description: "For repeated DST times" },
       },
       required: ["match"],
     },
-    async run({ match, title, due }) {
+    async run({ match, title, due, occurrence = "" }) {
       const needle = String(match || "").trim().toLowerCase();
       if (!needle) return { ok: false, output: "Tell me which task to update." };
       const open = loadTasks().filter((t) => !t.done);
@@ -2667,27 +2669,87 @@ export const TOOLS = [
       if (typeof title === "string" && title.trim()) patch.title = title.trim().slice(0, 200);
       let dueLabel = "";
       if (typeof due === "string" && due.trim()) {
+        const tz = config.timezone;
         const base = target.dueAt ? new Date(target.dueAt) : new Date();
-        const parsed = parseWhen(due, new Date(), { timeZone: config.timezone })
-          || parseWhen(due, base, { timeZone: config.timezone });
+        const parsed = parseWhen(due, new Date(), { timeZone: tz })
+          || parseWhen(due, base, { timeZone: tz });
         if (!parsed) {
+          const gap = detectDstGap(due, new Date(), { timeZone: tz }) || detectDstGap(due, base, { timeZone: tz });
+          if (gap) {
+            return {
+              ok: false,
+              needsClarification: true,
+              output: `${gap.wallTime} on ${gap.date} does not exist in ${gap.timeZone} because clocks spring forward for daylight saving time. Please pick another time (for example, ${gap.suggestedEarlier} or ${gap.suggestedLater}).`,
+            };
+          }
           return {
             ok: false,
             output: `I could not understand "${due}" as a date or time. Please clarify (e.g. "Friday at 4 PM", "day after tomorrow").`,
           };
         }
-        // If user says only a clock time ("make that 4 PM") and task already has a future due date, keep that day!
+        const buildAmbiguousResponse = (firstAt, secondAt) => {
+          const firstDisplay = formatClockWithOffset(firstAt, tz);
+          const secondDisplay = formatClockWithOffset(secondAt, tz);
+          return {
+            ok: false,
+            needsClarification: true,
+            clarification: {
+              kind: "dst_ambiguous",
+              tool: "update_task",
+              args: { match: target.id, ...(typeof title === "string" && title.trim() ? { title: title.trim() } : {}), due },
+              timeZone: tz,
+              options: [
+                { label: "first", iso: firstAt.toISOString(), display: firstDisplay },
+                { label: "second", iso: secondAt.toISOString(), display: secondDisplay },
+              ],
+            },
+            output: `That time occurs twice in ${tz} because clocks fall back for daylight saving time. Do you mean the first (${firstDisplay}) or the second (${secondDisplay})?`,
+          };
+        };
+        const occ = String(occurrence || "").trim().toLowerCase();
+        // If user says only a clock time ("make that 4 PM") and task already has a future due date,
+        // combine date and clock time in the OWNER's timezone — never host-local setHours/getHours!
         let nextAt = parsed.at;
+        let resolvedViaCombined = false;
         if (parsed.kind === "clock" && target.dueAt) {
           const prev = new Date(target.dueAt);
           if (Number.isFinite(prev.getTime())) {
-            const combined = new Date(prev.getTime());
-            combined.setHours(parsed.at.getHours(), parsed.at.getMinutes(), 0, 0);
-            if (combined.getTime() > Date.now()) nextAt = combined;
+            const prevParts = zonedWallParts(prev.getTime(), tz);
+            const nextParts = zonedWallParts(parsed.at.getTime(), tz);
+            const det = zonedWallToUtcDetailed(
+              prevParts.year, prevParts.month, prevParts.day,
+              nextParts.hour, nextParts.minute, 0,
+              tz,
+            );
+            if (det.dstGap) {
+              const earlier = formatClockWithOffset(new Date(det.utcMs - 30 * 60_000), tz);
+              const later = formatClockWithOffset(new Date(det.utcMs + 60 * 60_000), tz);
+              return {
+                ok: false,
+                needsClarification: true,
+                output: `That time does not exist in ${tz} because clocks spring forward for daylight saving time. Please pick another time (for example, ${earlier} or ${later}).`,
+              };
+            }
+            if (det.dstAmbiguous) {
+              const firstAt = new Date(det.utcMs);
+              const secondAt = new Date(det.secondUtcMs);
+              if (occ === "first") nextAt = firstAt;
+              else if (occ === "second") nextAt = secondAt;
+              else return buildAmbiguousResponse(firstAt, secondAt);
+              resolvedViaCombined = true;
+            } else if (det.utcMs > Date.now()) {
+              nextAt = new Date(det.utcMs);
+              resolvedViaCombined = true;
+            }
           }
         }
+        if (!resolvedViaCombined && parsed.ambiguous && parsed.secondAt) {
+          if (occ === "first") nextAt = parsed.at;
+          else if (occ === "second") nextAt = parsed.secondAt;
+          else return buildAmbiguousResponse(parsed.at, parsed.secondAt);
+        }
         patch.dueAt = nextAt.toISOString();
-        dueLabel = ` (due ${formatClock(nextAt, config.timezone)})`;
+        dueLabel = ` (due ${(parsed.ambiguous || occ) ? formatClockWithOffset(nextAt, tz) : formatClock(nextAt, tz)})`;
       }
       if (!Object.keys(patch).length) return { ok: false, output: "Specify a new title or due date/time." };
       saveTask({ ...target, ...patch, updatedAt: new Date().toISOString() });
@@ -2778,12 +2840,22 @@ export const TOOLS = [
       properties: {
         text: stringProp("What to remind them about, e.g. 'call mom'"),
         when: stringProp("The time phrase as the user said it, e.g. 'in 30 minutes' or 'at 6pm'"),
+        occurrence: { type: "string", enum: ["first", "second"], description: "For repeated DST times" },
       },
       required: ["text", "when"],
     },
-    async run({ text, when }, ctx = {}) {
-      const parsed = parseWhen(when, new Date(), { timeZone: config.timezone });
+    async run({ text, when, occurrence = "" }, ctx = {}) {
+      const tz = config.timezone;
+      const parsed = parseWhen(when, new Date(), { timeZone: tz });
       if (!parsed) {
+        const gap = detectDstGap(when, new Date(), { timeZone: tz });
+        if (gap) {
+          return {
+            ok: false,
+            needsClarification: true,
+            output: `${gap.wallTime} on ${gap.date} does not exist in ${gap.timeZone} because clocks spring forward for daylight saving time. Please pick another time (for example, ${gap.suggestedEarlier} or ${gap.suggestedLater}).`,
+          };
+        }
         return {
           ok: false,
           output:
@@ -2792,16 +2864,42 @@ export const TOOLS = [
         };
       }
       const cleanText = String(text).slice(0, 300);
-      const inHowLong = humaniseDuration(parsed.at.getTime() - Date.now());
+      const occ = String(occurrence || "").trim().toLowerCase();
+      let chosenAt = parsed.at;
+      if (parsed.ambiguous && parsed.secondAt) {
+        if (occ === "first") chosenAt = parsed.at;
+        else if (occ === "second") chosenAt = parsed.secondAt;
+        else {
+          const firstDisplay = formatClockWithOffset(parsed.at, tz);
+          const secondDisplay = formatClockWithOffset(parsed.secondAt, tz);
+          return {
+            ok: false,
+            needsClarification: true,
+            clarification: {
+              kind: "dst_ambiguous",
+              tool: "remind",
+              args: { text: cleanText, when },
+              timeZone: tz,
+              options: [
+                { label: "first", iso: parsed.at.toISOString(), display: firstDisplay },
+                { label: "second", iso: parsed.secondAt.toISOString(), display: secondDisplay },
+              ],
+            },
+            output: `That time occurs twice in ${tz} because clocks fall back for daylight saving time. Do you mean the first (${firstDisplay}) or the second (${secondDisplay})?`,
+          };
+        }
+      }
+      const inHowLong = humaniseDuration(chosenAt.getTime() - Date.now());
+      const whenLabel = (parsed.ambiguous || occ) ? formatClockWithOffset(chosenAt, tz) : formatClock(chosenAt, tz);
       if (ctx?.numericCorrection?.tool === "remind") {
         const original = loadReminders().find((reminder) => reminder.id === ctx.numericCorrection.recordId);
         if (!original || original.fired) return { ok: false, output: "The original reminder is no longer pending; no duplicate was created." };
-        const reminder = updateReminder(original.id, { text: cleanText, at: parsed.at.toISOString() });
+        const reminder = updateReminder(original.id, { text: cleanText, at: chosenAt.toISOString() });
         if (!reminder) return { ok: false, output: "The original reminder is no longer pending; no duplicate was created." };
         return {
           ok: true,
           output:
-            `Reminder set for ${formatClock(parsed.at, config.timezone)} (in ${inHowLong}, corrected): "${reminder.text}". ` +
+            `Reminder set for ${whenLabel} (in ${inHowLong}, corrected): "${reminder.text}". ` +
             `Delivering to ${reminder.address}.`,
           recordId: reminder.id,
         };
@@ -2809,7 +2907,7 @@ export const TOOLS = [
       const reminder = {
         id: `r_${Date.now()}_${randomBytes(3).toString("hex")}`,
         text: cleanText,
-        at: parsed.at.toISOString(),
+        at: chosenAt.toISOString(),
         address: ctx.target || "web:main",
         channel: ctx.channel || "web",
         sessionId: ctx.sessionId || null,
@@ -2824,7 +2922,7 @@ export const TOOLS = [
       return {
         ok: true,
         output:
-          `Reminder set for ${formatClock(parsed.at, config.timezone)} (in ${inHowLong}): "${verified.text}". ` +
+          `Reminder set for ${whenLabel} (in ${inHowLong}): "${verified.text}". ` +
           `Delivering to ${verified.address}.`,
         recordId: verified.id,
       };
