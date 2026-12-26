@@ -140,20 +140,41 @@ test("Phase 12: connected multi-step flow across documents, file organizer + und
     assert.equal(existsSync(v1), true);
     assert.match(readFileSync(v1, "utf8"), /1,00,000/);
 
-    // 6. Create recurring Friday summary workflow (consequential save -> disabled until approved!)
+    // 6. Recurring Friday summary workflow: MUST ask for folder clarification when reportFolder is missing
+    const wfNeedsFolder = await byName.get("workflow_create").run({
+      request: "Every Friday at 5 PM prepare a summary of documents updated this week and save it",
+      enable: true,
+    });
+    assert.equal(wfNeedsFolder.ok, false);
+    assert.equal(wfNeedsFolder.data.needsClarification, true);
+    assert.equal(wfNeedsFolder.data.missingParam, "reportFolder");
+    assert.equal(workflowStudio.getOverview().workflows.length, 0, "must not persist while clarification is pending");
+
+    // 7. Create with approved reportFolder -> MUST preserve Friday 17:00, docs.search (7d), summary.build, report.save, and stay disabled!
     const wfRes = await byName.get("workflow_create").run({
       request: "Every Friday at 5 PM prepare a summary of documents updated this week and save it",
-      enable: true, // tool must still force enabled=false if consequential steps exist
+      reportFolder: docsDir,
+      timezone: "Asia/Kolkata",
+      enable: true, // tool MUST still force enabled=false because report.save is consequential
     });
     assert.equal(wfRes.ok, true);
+    assert.equal(wfRes.data.hasConsequential, true, "report.save must be classified consequential from ACTION_CATALOG");
+    assert.equal(wfRes.data.enabled, false, "consequential scheduled workflow must stay disabled until explicit approval");
+    assert.equal(wfRes.data.trigger.kind, "weekly");
+    assert.equal(wfRes.data.trigger.day, 5, "must preserve Friday (day 5)");
+    assert.equal(wfRes.data.trigger.minuteOfDay, 1020, "must preserve 17:00 (minuteOfDay 1020)");
+    assert.equal(wfRes.data.trigger.timezone, "Asia/Kolkata");
+    assert.deepEqual(
+      wfRes.data.steps.map((s) => s.action),
+      ["docs.search", "summary.build", "report.save"],
+      "must preserve exact parsed steps including report.save",
+    );
+    assert.equal(wfRes.data.steps[0].args.days, 7);
     const listRes = await byName.get("workflow_list").run({});
     assert.equal(listRes.ok, true);
     assert.match(listRes.output, new RegExp(wfRes.data.workflowId));
-    if (wfRes.data.hasConsequential) {
-      assert.equal(wfRes.data.enabled, false, "consequential scheduled workflow must stay disabled until explicit approval");
-    }
 
-    // 7. Verify unapproved folder returns honest ok=false
+    // 8. Verify unapproved folder returns honest ok=false
     const deniedPlan = await byName.get("organize_plan").run({ folderId: "not-approved" });
     assert.equal(deniedPlan.ok, false);
   } finally {

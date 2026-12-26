@@ -112,6 +112,10 @@ function atClock(base, { h, m }) {
   return d;
 }
 
+function hasExplicitClockAttempt(text) {
+  return /\b(?:at|by)\s+(\S+)|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)\b|\b(?:half|quarter)\s+(?:past|to)\b|\b(?:noon|midnight)\b/i.test(text);
+}
+
 /**
  * @param {string} phrase e.g. "in 30 minutes", "tomorrow at 9", "18:30"
  * @param {Date} now reference point (defaults to real now)
@@ -123,13 +127,21 @@ export function parseWhen(phrase, now = new Date()) {
 
   // ── absolute ISO-ish first: "2026-11-05", "2026-11-05 14:30" ──
   // Must be checked before the loose clock matcher, which would otherwise read
-  // the year "2026" as the hour "20".
-  const iso = /(\d{4}-\d{2}-\d{2})(?:[ t](\d{1,2}:\d{2}))?/.exec(raw);
+  // the year "2026" as the hour "20". Also validate exact Y/M/D so JS does not
+  // silently roll "2026-02-29" into March 1, and reject past deadlines outright.
+  const iso = /(\d{4})-(\d{2})-(\d{2})(?:[ t](\d{1,2}):(\d{2}))?/.exec(raw);
   if (iso) {
-    const at = new Date(iso[2] ? `${iso[1]}T${iso[2]}:00` : `${iso[1]}T09:00:00`);
-    if (!Number.isNaN(at.getTime()) && at.getTime() > now.getTime()) {
-      return { at, kind: "absolute", phrase: raw };
-    }
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    const hour = iso[4] !== undefined ? Number(iso[4]) : 9;
+    const min = iso[5] !== undefined ? Number(iso[5]) : 0;
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59) return null;
+    const at = new Date(year, month - 1, day, hour, min, 0, 0);
+    if (Number.isNaN(at.getTime())) return null;
+    if (at.getFullYear() !== year || at.getMonth() !== month - 1 || at.getDate() !== day) return null;
+    if (at.getTime() <= now.getTime()) return null;
+    return { at, kind: "absolute", phrase: raw };
   }
 
   // ── relative: "in 30 minutes", "in 2h", "in an hour", "in half an hour" ──
@@ -153,6 +165,7 @@ export function parseWhen(phrase, now = new Date()) {
   if (/\bday after tomorrow\b/.test(raw)) {
     const rest = raw.replace(/\bday after tomorrow\b/, "");
     const clock = parseClock(rest);
+    if (!clock && hasExplicitClockAttempt(rest)) return null;
     const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
@@ -169,6 +182,7 @@ export function parseWhen(phrase, now = new Date()) {
   if (/\btomorrow\b/.test(raw)) {
     const rest = raw.replace(/\btomorrow\b/, "");
     const clock = parseClock(rest);
+    if (!clock && hasExplicitClockAttempt(rest)) return null;
     const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
@@ -184,6 +198,7 @@ export function parseWhen(phrase, now = new Date()) {
   // ── "tonight", "tonight at 8", "this evening at six" ──
   if (/\b(?:tonight|this evening|this afternoon|this morning)\b/.test(raw)) {
     const clock = parseClock(raw);
+    if (!clock && hasExplicitClockAttempt(raw)) return null;
     const defaultClock = /\bafternoon\b/.test(raw) ? { h: 14, m: 0 }
       : /\bmorning\b/.test(raw) ? { h: 9, m: 0 }
         : /\btonight\b/.test(raw) ? { h: 20, m: 0 }
@@ -203,6 +218,7 @@ export function parseWhen(phrase, now = new Date()) {
     if (qualifier === "next" && delta <= 2) delta += 7;
     const rest = raw.replace(wdMatch[0], "");
     const clock = parseClock(rest);
+    if (!clock && hasExplicitClockAttempt(rest)) return null;
     const defaultClock = /\bevening\b/.test(rest) ? { h: 18, m: 0 }
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
@@ -215,10 +231,10 @@ export function parseWhen(phrase, now = new Date()) {
     };
   }
 
-  // ── "at 6pm", "by 18:30", bare "6pm", "noon" ──
+  // ── "at 6pm", "by 18:30", bare "6pm", "noon", "half past six", "quarter to seven" ──
   const atMatch = /\b(?:at|by)\s+(\S.*)$/.exec(raw);
   const clockSource = atMatch ? atMatch[1] : raw;
-  const looksLikeTime = /(\d{1,2}:\d{2})|(\d{1,2}\s*(am|pm))\b|\b(noon|midnight)\b/.test(clockSource);
+  const looksLikeTime = /(\d{1,2}:\d{2})|(\d{1,2}\s*(am|pm))\b|\b(noon|midnight)\b|\b(half|quarter)\s+(past|to)\b/.test(clockSource);
   if (looksLikeTime) {
     const clock = parseClock(clockSource);
     if (clock) {

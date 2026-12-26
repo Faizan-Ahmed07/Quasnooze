@@ -2619,7 +2619,9 @@ export const TOOLS = [
       const task = { id: `t_${Date.now()}_${randomBytes(3).toString("hex")}`, title: cleanTitle, done: false, at: new Date().toISOString() };
       saveTask(task);
       const persisted = loadTasks().find((t) => t.id === task.id);
-      if (!persisted) return { ok: false, output: "Task save could not be verified on disk." };
+      if (!persisted || persisted.title !== cleanTitle || persisted.done !== false) {
+        return { ok: false, output: "Task save could not be verified on disk." };
+      }
       return { ok: true, output: `Added task: ${persisted.title}`, recordId: persisted.id };
     },
   },
@@ -2689,7 +2691,13 @@ export const TOOLS = [
       if (!Object.keys(patch).length) return { ok: false, output: "Specify a new title or due date/time." };
       saveTask({ ...target, ...patch, updatedAt: new Date().toISOString() });
       const verified = loadTasks().find((t) => t.id === target.id);
-      if (!verified) return { ok: false, output: "Task update could not be verified on disk." };
+      if (
+        !verified
+        || (patch.title !== undefined && verified.title !== patch.title)
+        || (patch.dueAt !== undefined && verified.dueAt !== patch.dueAt)
+      ) {
+        return { ok: false, output: "Task update could not be verified on disk." };
+      }
       return {
         ok: true,
         output: `Updated task: ${verified.title}${dueLabel || (verified.dueAt ? ` (due ${formatClock(new Date(verified.dueAt), config.timezone)})` : "")}`,
@@ -2809,7 +2817,9 @@ export const TOOLS = [
       };
       addReminder(reminder);
       const verified = loadReminders().find((r) => r.id === reminder.id);
-      if (!verified) return { ok: false, output: "Reminder save could not be verified on disk." };
+      if (!verified || verified.text !== cleanText || verified.at !== reminder.at) {
+        return { ok: false, output: "Reminder save could not be verified on disk." };
+      }
       return {
         ok: true,
         output:

@@ -20,6 +20,11 @@ let timer = null;
 let log = console;
 
 let inFlight = false;
+let workflowRunner = null;
+
+export function registerWorkflowRunner(fn) {
+  workflowRunner = typeof fn === "function" ? fn : null;
+}
 
 export async function tick(now = new Date(), { scoutFetch } = {}) {
   // setInterval does not wait for the previous tick. A channel that takes
@@ -38,7 +43,22 @@ export async function tick(now = new Date(), { scoutFetch } = {}) {
 async function deliverDue(now, { scoutFetch } = {}) {
   const reminders = await deliverReminders(now);
   const runs = await runSchedules(now, { scoutFetch });
-  return reminders + runs;
+  let wfRuns = 0;
+  if (workflowRunner && config.scheduledRuns !== false) {
+    try {
+      const outcomes = await workflowRunner(now);
+      wfRuns = Array.isArray(outcomes) ? outcomes.filter((o) => o && !o.skipped && o.status !== "missed" && o.status !== "duplicate").length : 0;
+      for (const o of (Array.isArray(outcomes) ? outcomes : [])) {
+        if (o?.status === "missed") log.warn?.(`workflow ${o.workflowId}: missed scheduled run at ${o.dueAt} (not auto-replayed)`);
+        else if (o?.status === "recovery_required") log.warn?.(`workflow ${o.workflowId}: skipped scheduled run (recovery required)`);
+        else if (o?.status === "failed") log.warn?.(`workflow ${o.workflowId}: scheduled run failed (${o.error})`);
+        else if (!o?.skipped && o?.executionId) log.info?.(`workflow scheduled run: ${o.workflowId} → ${o.status}`);
+      }
+    } catch (err) {
+      log.warn?.(`workflow scheduler: ${err.message}`);
+    }
+  }
+  return reminders + runs + wfRuns;
 }
 
 /**

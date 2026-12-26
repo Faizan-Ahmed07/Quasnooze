@@ -59,7 +59,7 @@ const fileOrganizer = createFileOrganizer({
   onFilesystemChange: async () => docLibrary.reindex({ force: false }),
 });
 
-const workflowStudio = createWorkflowEngine({
+export const workflowStudio = createWorkflowEngine({
   loadState: loadWorkflowsState,
   saveState: saveWorkflowsState,
   services: {
@@ -80,7 +80,21 @@ const workflowStudio = createWorkflowEngine({
     },
   },
 });
-registerFlagshipTools({ docLibrary, fileOrganizer, workflowStudio });
+registerFlagshipTools({
+  docLibrary,
+  fileOrganizer,
+  workflowStudio,
+  defaultTimezone: config.timezone,
+  isApprovedFolder: (p) => {
+    const target = resolve(String(p || ""));
+    const docFolders = docLibrary.getState().folders || [];
+    const orgFolders = fileOrganizer.getOverview().folders || [];
+    return [...docFolders, ...orgFolders].some((f) => {
+      const root = resolve(String(f.path || ""));
+      return target === root || target.startsWith(root + sep);
+    });
+  },
+});
 const betaFeedback = createBetaFeedbackStore(config.dataDir);
 const betaMetrics = createBetaMetricsStore(config.dataDir);
 const betaDemo = createBetaDemoManager({
@@ -1192,7 +1206,7 @@ async function handleApi(req, res, url) {
 
   if (path === "/api/workflows/parse" && req.method === "POST") {
     const body = await readBody(req, 8_000);
-    return json(res, 200, workflowStudio.parseWorkflowRequest(String(body?.request || "")));
+    return json(res, 200, workflowStudio.parseWorkflowRequest(String(body?.request || ""), { defaultTimezone: config.timezone }));
   }
 
   if (path === "/api/workflows/import" && req.method === "POST") {

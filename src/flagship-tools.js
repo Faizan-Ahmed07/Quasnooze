@@ -9,7 +9,7 @@
  * user-facing summaries backed by independent verification receipts.
  */
 import { TOOL_MAP, DANGEROUS, registerTool } from "./tools.js";
-import { parseIndianAmount } from "./indian-context.js";
+import { parseIndianAmount, formatInr, indianFinancialYearRange } from "./indian-context.js";
 
 const strProp = (description) => ({ type: "string", description });
 const numProp = (description) => ({ type: "number", description });
@@ -36,25 +36,35 @@ export const FLAGSHIP_TOOL_NAMES = new Set([
 export function selectFlagshipToolNames(text = "", referents = null, { hasAttachments = false } = {}) {
   const t = String(text || "").toLowerCase();
   const active = new Set();
+  const hasDocRef = Boolean(referents?.targets?.document);
+  const hasOrgRef = Boolean(referents?.targets?.organize);
+  const hasWfRef = Boolean(referents?.targets?.workflow);
   const wantsDocs = hasAttachments
     ? /\b(approved folder|document library|compare|versions|other documents|my documents)\b/.test(t)
     : /\b(doc|docs|document|documents|proposal|proposals|report|reports|invoice|invoices|gst|pdf|compare|version|versions|budget|lakh|crore|financial year|summary|summarize|cite|citation|source|sources)\b/.test(t);
   const wantsOrg = /\b(organize|organise|folder|folders|downloads|tidy|sort|move|rename|group|batch|plan|preview|undo|revert|rollback|pdfs|untouched|exclude)\b/.test(t);
-  const wantsWf = /\b(workflow|workflows|routine|routines|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month)|weekly|monthly|schedule|scheduled|automate|automation)\b/.test(t);
+  const wantsWf = /\b(workflow|workflows|routine|routines|every\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day|week|month|weekday|weekend)|weekly|monthly|schedule|scheduled|automate|automation)\b/.test(t);
+  const wantsSaveFollowUp = /\b(save\s+(?:that|it|this|the\s+report|the\s+summary)|do\s+that\s+every|cancel\s+(?:that|it))\b/.test(t);
 
-  if (wantsDocs || referents?.targets?.document) {
+  if (wantsDocs || hasDocRef) {
     for (const n of FLAGSHIP_TOOL_GROUPS.docs) active.add(n);
   }
-  if (wantsOrg || referents?.targets?.organize) {
+  if (wantsOrg || hasOrgRef) {
     for (const n of FLAGSHIP_TOOL_GROUPS.organize) active.add(n);
   }
-  if (wantsWf || referents?.targets?.workflow) {
+  if (wantsWf || hasWfRef || (wantsSaveFollowUp && (hasDocRef || hasWfRef || hasOrgRef))) {
     for (const n of FLAGSHIP_TOOL_GROUPS.workflow) active.add(n);
   }
   return active;
 }
 
-export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio } = {}) {
+export function buildFlagshipTools({
+  docLibrary,
+  fileOrganizer,
+  workflowStudio,
+  defaultTimezone = "",
+  isApprovedFolder = null,
+} = {}) {
   const tools = [];
 
   if (docLibrary) {
@@ -75,22 +85,70 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
         },
         async run({ query, ext = "", days = 0, folderId = "", limit = 8 }) {
           const cleanQuery = String(query || "").trim();
-          if (!cleanQuery) return { ok: false, output: "Provide a document search query." };
+          const numDays = Number(days) || 0;
+          const extStr = String(ext || "");
+          if (!cleanQuery && !numDays && !extStr) {
+            return { ok: false, output: "Provide a document search query or filter." };
+          }
           const amount = parseIndianAmount(cleanQuery);
-          const result = await docLibrary.search({
+          const formattedAmount = amount !== null ? formatInr(amount) : "";
+          const fyOffset = /\b(last|previous|prior)\s+(?:financial|fiscal)\s+year|\blast\s+fy\b/i.test(cleanQuery)
+            ? -1
+            : /\b(this|current)\s+(?:financial|fiscal)\s+year|\bcurrent\s+fy\b/i.test(cleanQuery)
+              ? 0
+              : null;
+          const financialYear = fyOffset !== null ? indianFinancialYearRange(new Date(), { offsetYears: fyOffset }) : null;
+          const safeLimit = Math.max(1, Math.min(20, Number(limit) || 8));
+          let result = await docLibrary.search({
             query: cleanQuery,
-            ext: String(ext || ""),
-            days: Number(days) || 0,
+            ext: extStr,
+            days: numDays,
             folderId: String(folderId || ""),
-            limit: Math.max(1, Math.min(20, Number(limit) || 8)),
+            limit: safeLimit,
           });
-          const hits = Array.isArray(result?.hits) ? result.hits : [];
+          let hits = Array.isArray(result?.hits) ? result.hits : [];
+          let matchedVia = "query";
+          // Natural-language Indian amount fallback: e.g. "one lakh twenty thousand" -> search "1,20,000"
+          if (!hits.length && amount !== null) {
+            for (const candidate of [amount.toLocaleString("en-IN"), String(amount)]) {
+              const alt = await docLibrary.search({
+                query: candidate,
+                ext: extStr,
+                days: numDays,
+                folderId: String(folderId || ""),
+                limit: safeLimit,
+              });
+              if (Array.isArray(alt?.hits) && alt.hits.length) {
+                hits = alt.hits;
+                matchedVia = "indian_amount";
+                break;
+              }
+            }
+          }
+          // Financial-year fallback: if query says "last/previous financial year", search the FY label (e.g. "FY 2025-26")
+          if (!hits.length && financialYear) {
+            const alt = await docLibrary.search({
+              query: financialYear.label,
+              ext: extStr,
+              days: numDays,
+              folderId: String(folderId || ""),
+              limit: safeLimit,
+            });
+            if (Array.isArray(alt?.hits) && alt.hits.length) {
+              result = alt;
+              hits = alt.hits;
+              matchedVia = "financial_year";
+            }
+          }
+          const contextNotes = [];
+          if (amount !== null) contextNotes.push(`amount ${formattedAmount}`);
+          if (financialYear) contextNotes.push(`${financialYear.label} (${financialYear.startIso} to ${financialYear.endIso})`);
+          const noteText = contextNotes.length ? ` (Interpreted: ${contextNotes.join(", ")})` : "";
           if (!hits.length) {
             return {
               ok: true,
-              output: `No matching documents found in approved folders for "${cleanQuery}".` +
-                (amount !== null ? ` (Interpreted amount: ${amount.toLocaleString("en-IN")})` : ""),
-              data: { hits: [], count: 0, parsedAmount: amount },
+              output: `No matching documents found in approved folders for "${cleanQuery || "filter"}".${noteText}`,
+              data: { hits: [], count: 0, parsedAmount: amount, formattedAmount, financialYear, matchedVia },
             };
           }
           const lines = hits.map((h, i) => {
@@ -101,9 +159,9 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
           });
           return {
             ok: true,
-            output: `Found ${hits.length} matching source(s):\n${lines.join("\n")}`,
+            output: `Found ${hits.length} matching source(s)${noteText}:\n${lines.join("\n")}`,
             sources: hits.map((h) => ({ path: h.path, fileName: h.fileName, start: h.start, end: h.end })),
-            data: { hits, count: hits.length, parsedAmount: amount },
+            data: { hits, count: hits.length, parsedAmount: amount, formattedAmount, financialYear, matchedVia },
           };
         },
       },
@@ -122,24 +180,26 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
           if (!leftPath || !rightPath) return { ok: false, output: "Provide both leftPath and rightPath to compare." };
           try {
             const diff = await docLibrary.compare({ leftPath: String(leftPath), rightPath: String(rightPath) });
+            const leftName = diff?.left?.fileName || diff?.leftName || leftPath;
+            const rightName = diff?.right?.fileName || diff?.rightName || rightPath;
             if (diff?.identical) {
               return {
                 ok: true,
-                output: `The two documents are identical (${diff.leftName || leftPath} and ${diff.rightName || rightPath}).`,
+                output: `The two documents are identical (${leftName} and ${rightName}).`,
                 data: diff,
               };
             }
             const added = Array.isArray(diff?.added) ? diff.added : [];
             const removed = Array.isArray(diff?.removed) ? diff.removed : [];
             const lines = [
-              `Compared ${diff.leftName || leftPath} vs ${diff.rightName || rightPath}: ${removed.length} line(s) removed, ${added.length} line(s) added.`,
+              `Compared ${leftName} vs ${rightName}: ${removed.length} line(s) removed, ${added.length} line(s) added.`,
             ];
             for (const r of removed.slice(0, 8)) lines.push(`- ${typeof r === "string" ? r : (r.text || JSON.stringify(r))}`);
             for (const a of added.slice(0, 8)) lines.push(`+ ${typeof a === "string" ? a : (a.text || JSON.stringify(a))}`);
             return {
               ok: true,
               output: lines.join("\n"),
-              data: diff,
+              data: { ...diff, leftName, rightName, addedCount: added.length, removedCount: removed.length },
             };
           } catch (err) {
             return { ok: false, output: `Could not compare documents: ${err.message}` };
@@ -170,14 +230,18 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
               folderId: String(folderId || ""),
             });
             const citations = Array.isArray(result?.citations) ? result.citations : [];
+            const warnings = Array.isArray(result?.warnings) ? result.warnings.filter(Boolean) : [];
             const citeText = citations.length
-              ? `\nSources: ${citations.map((c) => c.fileName || c.path || c).join(", ")}`
+              ? `\nSources: ${citations.map((c) => c.title || c.ref || c.fileName || c.path || String(c)).join(", ")}`
+              : "";
+            const warnText = warnings.length
+              ? `\nWarnings:\n${warnings.map((w) => `- ${w}`).join("\n")}`
               : "";
             return {
               ok: true,
-              output: `${result?.answer || "No grounded answer found in approved documents."}${citeText}`,
-              sources: citations,
-              data: result,
+              output: `${result?.answer || "No grounded answer found in approved documents."}${citeText}${warnText}`,
+              sources: citations.map((c) => ({ path: c.path, title: c.title || c.ref || c.fileName, start: c.start, end: c.end })),
+              data: { ...result, grounded: Boolean(result?.grounded), warnings },
             };
           } catch (err) {
             return { ok: false, output: `Could not query documents: ${err.message}` };
@@ -240,6 +304,47 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
               excludeExts: Array.isArray(excludeExts) ? excludeExts : [],
               conflictMode: conflictMode === "rename" ? "rename" : "skip",
             });
+            if (plan?.needsClarification) {
+              return {
+                ok: false,
+                output: plan.question || "Please clarify how you want these files organized.",
+                data: {
+                  needsClarification: true,
+                  intent: plan.intent || "clarify",
+                  question: plan.question || "",
+                  safetyNote: plan.safetyNote || "",
+                },
+              };
+            }
+            if (plan?.intent === "undo") {
+              return {
+                ok: true,
+                output: plan.message || "Use organize_undo with a batch ID to safely revert the latest batch.",
+                data: { intent: "undo" },
+              };
+            }
+            if (plan?.intent === "duplicates") {
+              const dupCount = Array.isArray(plan.duplicates) ? plan.duplicates.length : 0;
+              return {
+                ok: true,
+                output: `Found ${dupCount} duplicate group(s) across ${plan.fileCount ?? 0} file(s). Nothing has been moved.`,
+                data: { intent: "duplicates", duplicates: plan.duplicates || [], fileCount: plan.fileCount ?? 0 },
+              };
+            }
+            if (plan?.intent === "filter_stale") {
+              const staleCount = Array.isArray(plan.staleFiles) ? plan.staleFiles.length : 0;
+              return {
+                ok: true,
+                output: `Found ${staleCount} file(s) inactive for ${plan.inactiveDays ?? 0}+ day(s). Nothing has been moved.`,
+                data: { intent: "filter_stale", staleFiles: plan.staleFiles || [], inactiveDays: plan.inactiveDays ?? 0 },
+              };
+            }
+            if (!plan?.planId || !plan?.planHash) {
+              return {
+                ok: false,
+                output: "Organization preview could not be generated with a verifiable plan hash.",
+              };
+            }
             const ops = Array.isArray(plan?.operations) ? plan.operations : [];
             const lines = [
               `Preview plan ${plan.planId} (hash ${String(plan.planHash || "").slice(0, 10)}) for ${match.label || match.path}: ${ops.length} planned move(s). Nothing has been moved yet.`,
@@ -349,38 +454,198 @@ export function buildFlagshipTools({ docLibrary, fileOrganizer, workflowStudio }
             request: strProp("Workflow description"),
             name: strProp("Workflow name"),
             enable: boolProp("Enable if non-consequential"),
+            reportFolder: strProp("Approved destination folder for saved reports"),
+            timezone: strProp("Explicit IANA timezone (e.g. Asia/Kolkata)"),
           },
           required: ["request"],
         },
-        async run({ request, name = "", enable = false }) {
+        async run({ request, name = "", enable = false, reportFolder = "", timezone = "" }) {
           const text = String(request || "").trim();
           if (!text) return { ok: false, output: "Describe the workflow you want to create." };
           try {
-            const parsed = workflowStudio.parseWorkflowRequest(text);
-            const steps = Array.isArray(parsed?.steps) && parsed.steps.length
-              ? parsed.steps
-              : [
-                { id: "s1", action: "docs.search", args: { query: text, days: 7 } },
-                { id: "s2", action: "summary.build", args: { title: name || parsed?.name || "Weekly Summary" } },
-              ];
-            const hasConsequential = steps.some((s) => ["organize.execute", "report.save", "tasks.add"].includes(s.action));
-            const wf = workflowStudio.createWorkflow({
-              name: String(name || parsed?.name || text.slice(0, 60)),
-              description: parsed?.description || text,
-              trigger: parsed?.trigger || { kind: "manual", label: "Manual" },
-              parameters: parsed?.parameters || [],
-              steps,
-              enabled: hasConsequential ? false : Boolean(enable),
+            const explicitTz = String(timezone || "").trim();
+            if (explicitTz) {
+              try {
+                Intl.DateTimeFormat(undefined, { timeZone: explicitTz });
+              } catch {
+                return { ok: false, output: `Invalid timezone "${explicitTz}". Provide a valid IANA timezone (e.g. Asia/Kolkata, UTC).` };
+              }
+            }
+            const parsed = workflowStudio.parseWorkflowRequest(text, {
+              defaultTimezone: explicitTz || defaultTimezone || "",
             });
-            // Independent persistence verification
+            if (parsed?.needsClarification) {
+              const question = parsed.question || "Please clarify the schedule, time, or steps for this workflow before I create it.";
+              return {
+                ok: false,
+                output: question,
+                data: {
+                  needsClarification: true,
+                  question,
+                  partialTrigger: parsed.partialTrigger || null,
+                },
+              };
+            }
+            const draft = parsed?.draft;
+            if (!draft || typeof draft !== "object" || !Array.isArray(draft.steps) || draft.steps.length === 0) {
+              return {
+                ok: false,
+                output: "I could not convert that request into supported workflow steps. Nothing was created.",
+                data: { needsClarification: true, unsupported: true },
+              };
+            }
+
+            const overview = workflowStudio.getOverview();
+            const actionCatalog = new Map((overview?.actions || []).map((a) => [a.id, a]));
+            const clonedParams = Array.isArray(draft.parameters) ? structuredClone(draft.parameters) : [];
+            const clonedSteps = structuredClone(draft.steps);
+            const cleanReportFolder = String(reportFolder || "").trim();
+            const hasSaveReportStep = clonedSteps.some((s) => s.action === "report.save");
+
+            if (hasSaveReportStep) {
+              if (!cleanReportFolder) {
+                const question = "Before I create this workflow, which approved folder should the report be saved to?";
+                return {
+                  ok: false,
+                  output: question,
+                  data: {
+                    needsClarification: true,
+                    missingParam: "reportFolder",
+                    question,
+                    draftPreview: {
+                      name: String(name || draft.name || text.slice(0, 60)),
+                      trigger: draft.trigger,
+                      stepActions: clonedSteps.map((s) => s.action),
+                    },
+                  },
+                };
+              }
+              if (typeof isApprovedFolder === "function" && !isApprovedFolder(cleanReportFolder)) {
+                return {
+                  ok: false,
+                  output: `Folder "${cleanReportFolder}" is not approved yet. Approve it first before creating a workflow that saves reports there.`,
+                  data: { needsApproval: true, missingParam: "reportFolder", folder: cleanReportFolder },
+                };
+              }
+              const folderParam = clonedParams.find((p) => p.name === "reportFolder");
+              if (folderParam) {
+                folderParam.defaultValue = cleanReportFolder;
+              } else {
+                clonedParams.push({
+                  name: "reportFolder",
+                  type: "folder",
+                  required: true,
+                  defaultValue: cleanReportFolder,
+                  label: "Approved report folder",
+                });
+              }
+              for (const step of clonedSteps) {
+                if (step.action === "report.save") {
+                  step.args = { ...(step.args || {}), folder: "{{reportFolder}}" };
+                }
+              }
+            }
+
+            const draftTrigger = draft.trigger && typeof draft.trigger === "object"
+              ? { ...draft.trigger }
+              : { kind: "manual", label: "Manual" };
+            if (draftTrigger.kind !== "manual" && explicitTz) {
+              draftTrigger.timezone = explicitTz;
+            } else if (draftTrigger.kind !== "manual" && !draftTrigger.timezone && defaultTimezone) {
+              draftTrigger.timezone = defaultTimezone;
+            }
+
+            // Classify consequential steps strictly from the production ACTION_CATALOG.
+            const hasConsequential = clonedSteps.some((s) => Boolean(actionCatalog.get(s.action)?.consequential));
+            const intendedName = String(name || draft.name || text.slice(0, 60)).trim().slice(0, 100);
+            const intendedEnabled = hasConsequential ? false : Boolean(enable);
+
+            // Prevent duplicate workflow creation on retries (semantic match).
+            const existing = (overview?.workflows || []).find((w) => {
+              const sameName = String(w.name || "").trim().toLowerCase() === intendedName.toLowerCase();
+              const sameTrigger = w.trigger?.kind === draftTrigger.kind
+                && (draftTrigger.kind !== "weekly" || w.trigger?.day === draftTrigger.day)
+                && (draftTrigger.kind === "manual" || w.trigger?.minuteOfDay === draftTrigger.minuteOfDay)
+                && (draftTrigger.kind === "manual" || !draftTrigger.timezone || w.trigger?.timezone === draftTrigger.timezone);
+              const existingActions = (w.steps || []).map((s) => s.action).join(",");
+              const intendedActions = clonedSteps.map((s) => s.action).join(",");
+              const existingFolder = (w.parameters || []).find((p) => p.name === "reportFolder")?.defaultValue || "";
+              return sameName && sameTrigger && existingActions === intendedActions && existingFolder === cleanReportFolder;
+            });
+            if (existing) {
+              return {
+                ok: true,
+                output: `Workflow "${existing.name}" (${existing.id}, v${existing.version}) already exists with the same schedule and steps — skipped creating a duplicate.`,
+                data: {
+                  workflowId: existing.id,
+                  version: existing.version,
+                  enabled: existing.enabled,
+                  trigger: existing.trigger,
+                  steps: existing.steps,
+                  parameters: existing.parameters,
+                  hasConsequential,
+                  duplicate: true,
+                },
+              };
+            }
+
+            const wf = workflowStudio.createWorkflow({
+              name: intendedName,
+              description: draft.description || text,
+              trigger: draftTrigger,
+              parameters: clonedParams,
+              steps: clonedSteps,
+              enabled: intendedEnabled,
+            });
+
+            // Independent persistence verification: reload and compare semantic content.
             const saved = workflowStudio.getOverview()?.workflows?.find((w) => w.id === wf.id);
             if (!saved) {
               return { ok: false, output: "Workflow creation could not be verified on disk." };
             }
+            const mismatches = [];
+            if (saved.name !== intendedName) mismatches.push("name");
+            if (saved.trigger?.kind !== draftTrigger.kind) mismatches.push("trigger.kind");
+            if (draftTrigger.kind === "weekly" && saved.trigger?.day !== draftTrigger.day) mismatches.push("trigger.day");
+            if (draftTrigger.kind !== "manual" && saved.trigger?.minuteOfDay !== draftTrigger.minuteOfDay) mismatches.push("trigger.minuteOfDay");
+            if (draftTrigger.kind !== "manual" && draftTrigger.timezone && saved.trigger?.timezone !== draftTrigger.timezone) mismatches.push("trigger.timezone");
+            if (saved.enabled !== intendedEnabled) mismatches.push("enabled");
+            const savedActions = (saved.steps || []).map((s) => s.action);
+            const expectedActions = clonedSteps.map((s) => s.action);
+            if (savedActions.length !== expectedActions.length || savedActions.some((a, i) => a !== expectedActions[i])) {
+              mismatches.push("steps");
+            }
+            if (hasSaveReportStep) {
+              const savedFolder = (saved.parameters || []).find((p) => p.name === "reportFolder")?.defaultValue || "";
+              if (savedFolder !== cleanReportFolder) mismatches.push("reportFolder");
+            }
+            if (mismatches.length) {
+              return {
+                ok: false,
+                output: `Saved workflow did not match the intended definition (${mismatches.join(", ")}). Please inspect before enabling.`,
+                data: { workflowId: saved.id, mismatches },
+              };
+            }
+
+            const schedText = saved.trigger?.label || saved.trigger?.kind || "manual";
+            const statusText = saved.enabled
+              ? "enabled"
+              : hasConsequential
+                ? "disabled (requires explicit approval before consequential scheduled actions)"
+                : "disabled";
             return {
               ok: true,
-              output: `Created workflow "${saved.name}" (${saved.id}, v${saved.version}) — schedule: ${saved.trigger?.label || "manual"}, status: ${saved.enabled ? "enabled" : "disabled (requires explicit approval before scheduled consequential actions)"}.`,
-              data: { workflowId: saved.id, version: saved.version, enabled: saved.enabled, trigger: saved.trigger, hasConsequential },
+              output: `Created workflow "${saved.name}" (${saved.id}, v${saved.version}) — schedule: ${schedText}${saved.trigger?.timezone && saved.trigger.kind !== "manual" ? ` [${saved.trigger.timezone}]` : ""}, steps: ${savedActions.join(" → ")}, status: ${statusText}.`,
+              data: {
+                workflowId: saved.id,
+                version: saved.version,
+                enabled: saved.enabled,
+                trigger: saved.trigger,
+                steps: saved.steps,
+                parameters: saved.parameters,
+                hasConsequential,
+                duplicate: false,
+              },
             };
           } catch (err) {
             return { ok: false, output: `Could not create workflow: ${err.message}` };
