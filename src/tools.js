@@ -22,7 +22,7 @@ import { approxTokens } from "./budget.js";
 import { searchDocuments } from "./documents.js";
 import { addSource } from "./sources.js";
 import {
-  remember, correctMemory, loadMemory, forget, loadTasks, saveTask, searchSessions,
+  remember, correctMemory, loadMemory, forget, loadTasks, saveTask, deleteTask, searchSessions,
   addReminder, loadReminders, updateReminder, pendingReminders, removeReminder,
   loadFileJournal, appendFileJournal, updateFileJournalEntry,
 } from "./store.js";
@@ -2129,25 +2129,21 @@ export const TOOLS = [
     name: "move_path",
     dangerous: true,
     description:
-      "Move files or folders inside the workspace as ONE approved plan: pass every operation in a single call so " +
-      "the whole batch is previewed and approved once. Both paths must be in the same workspace root — cross-root " +
-      "moves are refused, never copied. An existing destination is refused unless overwrite:true, which moves it to " +
-      "the local trash first; nothing is ever deleted. Each mutation is journaled under one batch id; " +
-      "list_recent_changes shows the record and undo_last reverses the whole batch.",
+      "Move files/folders within the same workspace root as one approved, journaled batch (reversible via undo_last; never deletes).",
     parameters: {
       type: "object",
       properties: {
         operations: {
           type: "array",
-          description: `1-${FILE_BATCH_MAX} operations to run as one approved, journaled batch`,
+          description: `1-${FILE_BATCH_MAX} moves`,
           items: {
             type: "object",
             properties: {
-              from: stringProp("Source path inside the workspace"),
-              to: stringProp("Destination path inside the same workspace root"),
+              from: stringProp("Source path"),
+              to: stringProp("Destination path (same root)"),
               overwrite: {
                 type: "boolean",
-                description: "Default false: refuse an existing destination. true: move the existing item to the local trash first (never delete)",
+                description: "If true, trash existing target first",
               },
             },
             required: ["from", "to"],
@@ -2168,24 +2164,21 @@ export const TOOLS = [
     name: "rename_path",
     dangerous: true,
     description:
-      "Rename files or folders in place as one approved plan: operations is an array of {path, new_name, overwrite?}. " +
-      "new_name is a plain name (no slashes) replacing the final component — use move_path to change folders. An " +
-      "existing destination is refused unless overwrite:true (the existing item goes to the local trash first; " +
-      "nothing is deleted). Journaled per batch; undo_last reverses it.",
+      "Rename files/folders in place as one approved, journaled batch (new_name has no slashes; reversible via undo_last; never deletes).",
     parameters: {
       type: "object",
       properties: {
         operations: {
           type: "array",
-          description: `1-${FILE_BATCH_MAX} renames to run as one approved, journaled batch`,
+          description: `1-${FILE_BATCH_MAX} renames`,
           items: {
             type: "object",
             properties: {
-              path: stringProp("Existing path inside the workspace"),
-              new_name: stringProp("New plain file name (no slashes), e.g. 'report-final.pdf'"),
+              path: stringProp("Existing path"),
+              new_name: stringProp("New file name (no slashes)"),
               overwrite: {
                 type: "boolean",
-                description: "Default false: refuse an existing destination. true: move the existing item to the local trash first (never delete)",
+                description: "If true, trash existing target first",
               },
             },
             required: ["path", "new_name"],
@@ -2206,18 +2199,16 @@ export const TOOLS = [
     name: "trash_path",
     dangerous: true,
     description:
-      "Move files or folders to the local trash directory (.quasnooze-trash inside their workspace root) as one " +
-      "approved plan: operations is an array of {path}. This is never a delete — the bytes stay on disk, the " +
-      "journal records where they went, and undo_last restores every original path.",
+      "Move files/folders to .quasnooze-trash as one approved, journaled batch (never deletes; reversible via undo_last).",
     parameters: {
       type: "object",
       properties: {
         operations: {
           type: "array",
-          description: `1-${FILE_BATCH_MAX} paths to move into the local trash in one approved, journaled batch`,
+          description: `1-${FILE_BATCH_MAX} paths`,
           items: {
             type: "object",
-            properties: { path: stringProp("Path inside the workspace to move to the trash") },
+            properties: { path: stringProp("Path to trash") },
             required: ["path"],
           },
         },
@@ -2627,7 +2618,9 @@ export const TOOLS = [
       }
       const task = { id: `t_${Date.now()}_${randomBytes(3).toString("hex")}`, title: cleanTitle, done: false, at: new Date().toISOString() };
       saveTask(task);
-      return { ok: true, output: `Added task: ${task.title}`, recordId: task.id };
+      const persisted = loadTasks().find((t) => t.id === task.id);
+      if (!persisted) return { ok: false, output: "Task save could not be verified on disk." };
+      return { ok: true, output: `Added task: ${persisted.title}`, recordId: persisted.id };
     },
   },
   {
@@ -2638,13 +2631,109 @@ export const TOOLS = [
       const tasks = loadTasks().sort((a, b) => Number(a.done) - Number(b.done));
       return {
         ok: true,
-        output: tasks.map((t) => `${t.done ? "✅" : "◻️"} ${t.title}`).join("\n") || "No tasks.",
+        output: tasks.map((t) => `${t.done ? "✅" : "◻️"} ${t.title}${t.dueAt ? ` (due ${formatClock(new Date(t.dueAt), config.timezone)})` : ""}`).join("\n") || "No tasks.",
+      };
+    },
+  },
+  {
+    name: "update_task",
+    description: "Update an open task's title or due date/time.",
+    parameters: {
+      type: "object",
+      properties: {
+        match: stringProp("Title substring or ID"),
+        title: stringProp("New title"),
+        due: stringProp("Due phrase (e.g. 'Friday', '4 PM')"),
+      },
+      required: ["match"],
+    },
+    async run({ match, title, due }) {
+      const needle = String(match || "").trim().toLowerCase();
+      if (!needle) return { ok: false, output: "Tell me which task to update." };
+      const open = loadTasks().filter((t) => !t.done);
+      const byId = open.find((t) => t.id.toLowerCase() === needle);
+      const matches = byId ? [byId] : open.filter((t) => t.title.toLowerCase().includes(needle));
+      if (!matches.length) return { ok: false, output: `No open task matching "${match}".` };
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          output: `Multiple open tasks match "${match}". Which one should I update?\n${matches.map((m) => `- ${m.title}`).join("\n")}`,
+        };
+      }
+      const target = matches[0];
+      const patch = {};
+      if (typeof title === "string" && title.trim()) patch.title = title.trim().slice(0, 200);
+      let dueLabel = "";
+      if (typeof due === "string" && due.trim()) {
+        const base = target.dueAt ? new Date(target.dueAt) : new Date();
+        const parsed = parseWhen(due, new Date()) || parseWhen(due, base);
+        if (!parsed) {
+          return {
+            ok: false,
+            output: `I could not understand "${due}" as a date or time. Please clarify (e.g. "Friday at 4 PM", "day after tomorrow").`,
+          };
+        }
+        // If user says only a clock time ("make that 4 PM") and task already has a future due date, keep that day!
+        let nextAt = parsed.at;
+        if (parsed.kind === "clock" && target.dueAt) {
+          const prev = new Date(target.dueAt);
+          if (Number.isFinite(prev.getTime())) {
+            const combined = new Date(prev.getTime());
+            combined.setHours(parsed.at.getHours(), parsed.at.getMinutes(), 0, 0);
+            if (combined.getTime() > Date.now()) nextAt = combined;
+          }
+        }
+        patch.dueAt = nextAt.toISOString();
+        dueLabel = ` (due ${formatClock(nextAt, config.timezone)})`;
+      }
+      if (!Object.keys(patch).length) return { ok: false, output: "Specify a new title or due date/time." };
+      saveTask({ ...target, ...patch, updatedAt: new Date().toISOString() });
+      const verified = loadTasks().find((t) => t.id === target.id);
+      if (!verified) return { ok: false, output: "Task update could not be verified on disk." };
+      return {
+        ok: true,
+        output: `Updated task: ${verified.title}${dueLabel || (verified.dueAt ? ` (due ${formatClock(new Date(verified.dueAt), config.timezone)})` : "")}`,
+        recordId: verified.id,
+        data: verified,
+      };
+    },
+  },
+  {
+    name: "cancel_task",
+    description: "Cancel and remove an open task (asks if ambiguous).",
+    parameters: {
+      type: "object",
+      properties: { title: stringProp("Title substring or ID") },
+      required: ["title"],
+    },
+    async run({ title }) {
+      const needle = String(title || "").trim().toLowerCase();
+      if (!needle) return { ok: false, output: "Tell me which task to cancel." };
+      const open = loadTasks().filter((t) => !t.done);
+      const byId = open.find((t) => t.id.toLowerCase() === needle);
+      const matches = byId ? [byId] : open.filter((t) => t.title.toLowerCase().includes(needle));
+      if (!matches.length) return { ok: false, output: `No open task matching "${title}".` };
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          output: `Multiple open tasks match "${title}". Which one should I cancel?\n${matches.map((m) => `- ${m.title}`).join("\n")}`,
+        };
+      }
+      const target = matches[0];
+      deleteTask(target.id);
+      const stillThere = loadTasks().some((t) => t.id === target.id);
+      if (stillThere) return { ok: false, output: `Could not verify cancellation of "${target.title}".` };
+      return {
+        ok: true,
+        output: `Cancelled task: ${target.title}`,
+        recordId: target.id,
+        data: { cancelledId: target.id, cancelledTitle: target.title },
       };
     },
   },
   {
     name: "complete_task",
-    description: "Mark a task done by matching part of its title.",
+    description: "Mark a task done by matching part of its title. Asks for clarification when multiple open tasks match.",
     parameters: {
       type: "object",
       properties: { title: stringProp("Substring of the task title") },
@@ -2653,11 +2742,20 @@ export const TOOLS = [
     async run({ title }) {
       const needle = String(title).toLowerCase();
       const tasks = loadTasks();
-      const match = tasks.find((t) => !t.done && t.title.toLowerCase().includes(needle));
-      if (!match) return { ok: false, output: `No open task matching "${title}".` };
+      const matches = tasks.filter((t) => !t.done && t.title.toLowerCase().includes(needle));
+      if (!matches.length) return { ok: false, output: `No open task matching "${title}".` };
+      if (matches.length > 1) {
+        return {
+          ok: false,
+          output: `Multiple open tasks match "${title}". Which one did you finish?\n${matches.map((m) => `- ${m.title}`).join("\n")}`,
+        };
+      }
+      const match = matches[0];
       match.done = true;
       saveTask(match);
-      return { ok: true, output: `Done: ${match.title}` };
+      const verified = loadTasks().find((t) => t.id === match.id);
+      if (!verified?.done) return { ok: false, output: `Could not verify completion of "${match.title}".` };
+      return { ok: true, output: `Done: ${verified.title}`, recordId: verified.id };
     },
   },
   {
@@ -2710,12 +2808,14 @@ export const TOOLS = [
         createdAt: new Date().toISOString(),
       };
       addReminder(reminder);
+      const verified = loadReminders().find((r) => r.id === reminder.id);
+      if (!verified) return { ok: false, output: "Reminder save could not be verified on disk." };
       return {
         ok: true,
         output:
-          `Reminder set for ${formatClock(parsed.at, config.timezone)} (in ${inHowLong}): "${reminder.text}". ` +
-          `Delivering to ${reminder.address}.`,
-        recordId: reminder.id,
+          `Reminder set for ${formatClock(parsed.at, config.timezone)} (in ${inHowLong}): "${verified.text}". ` +
+          `Delivering to ${verified.address}.`,
+        recordId: verified.id,
       };
     },
   },
@@ -3642,7 +3742,7 @@ if (isTrackerEnabled()) TOOLS.push(...TRACKER_TOOLS);
 export const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 /** Tool schemas in the shape both Ollama and OpenAI accept. */
-export function toolSchemas() {
+export function toolSchemas({ includeTool = null } = {}) {
   // Derived from the map, not the array, so a tool registered at boot (an MCP
   // server, a user module) is offered to the model without touching this file.
   const clipOn = isClipboardEnabled();
@@ -3652,6 +3752,7 @@ export function toolSchemas() {
     // Ticket tools are opt-in: a machine that never enabled them is never
     // offered them, so the model cannot spend a turn discovering a refusal.
     .filter((t) => trackerOn || !TRACKER_TOOL_NAMES.includes(t.name))
+    .filter((t) => !includeTool || includeTool(t.name))
     .map((t) => ({
       type: "function",
       function: { name: t.name, description: t.description, parameters: t.parameters },
@@ -3663,10 +3764,15 @@ export function toolSchemas() {
   // defaults or required fields) until there is room for the conversation.
   const maxToolTokens = Math.max(1200, Number(config.numCtx) - Number(config.numPredict) - 1600);
   if (approxTokens(JSON.stringify(schemas)) <= maxToolTokens) return schemas;
-  for (const cap of [240, 200, 160, 120, 80]) {
+  let lastCompact = schemas;
+  for (const cap of [240, 200, 160, 120, 80, 48, 0]) {
     const compact = schemas.map((schema) => {
       const fn = schema.function;
-      const clip = (value) => typeof value === "string" && value.length > cap ? `${value.slice(0, cap - 1)}…` : value;
+      const clip = (value) => {
+        if (typeof value !== "string") return value;
+        if (cap === 0) return "";
+        return value.length > cap ? `${value.slice(0, cap - 1)}…` : value;
+      };
       const properties = {};
       for (const [key, prop] of Object.entries(fn.parameters?.properties || {})) {
         properties[key] = prop && typeof prop === "object" ? { ...prop, ...(prop.description ? { description: clip(prop.description) } : {}) } : prop;
@@ -3680,9 +3786,10 @@ export function toolSchemas() {
         },
       };
     });
+    lastCompact = compact;
     if (approxTokens(JSON.stringify(compact)) <= maxToolTokens) return compact;
   }
-  return schemas;
+  return lastCompact;
 }
 
 export const DANGEROUS = new Set(TOOLS.filter((t) => t.dangerous).map((t) => t.name));

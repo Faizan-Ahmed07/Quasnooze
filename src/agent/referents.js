@@ -32,11 +32,23 @@ const TOOL_FAMILIES = Object.freeze({
   shell: "shell",
   add_task: "task",
   list_tasks: "task",
+  update_task: "task",
+  cancel_task: "task",
   complete_task: "task",
   remind: "reminder",
   list_reminders: "reminder",
   cancel_reminder: "reminder",
   schedule: "schedule",
+  docs_search: "document",
+  docs_compare: "document",
+  docs_ask: "document",
+  organize_list_folders: "organize",
+  organize_plan: "organize",
+  organize_execute: "organize",
+  organize_undo: "organize",
+  workflow_list: "workflow",
+  workflow_create: "workflow",
+  workflow_run: "workflow",
   search_documents: "search",
   search_web: "search",
   search_history: "search",
@@ -65,6 +77,11 @@ const LIST_ONLY_TOOLS = new Set([
   "search_web",
   "search_history",
   "recall",
+  "docs_search",
+  "docs_compare",
+  "docs_ask",
+  "organize_list_folders",
+  "workflow_list",
 ]);
 
 // A screen click is never a replayable action. Its opaque target belongs to a
@@ -175,8 +192,38 @@ export function extractTarget(name, args = {}, result = {}, { ok = Boolean(resul
     case "add_task":
     case "complete_task":
       return args?.title ? { target: String(args.title), summary: `${name}: ${args.title}` } : null;
-    case "remind":
-      return args?.message ? { target: String(args.message), summary: `remind: ${args.message}` } : null;
+    case "update_task": {
+      const target = String(result?.data?.title || args?.title || args?.match || "");
+      return target ? { target, summary: `update_task: ${target}` } : null;
+    }
+    case "cancel_task": {
+      const target = String(result?.data?.cancelledTitle || args?.title || "");
+      return target ? { target, summary: `cancelled task: ${target}` } : null;
+    }
+    case "docs_search": {
+      const first = result?.sources?.[0]?.path || result?.sources?.[0]?.fileName || args?.query;
+      return first ? { target: String(first), summary: `docs_search: ${first}` } : null;
+    }
+    case "docs_compare": {
+      const target = args?.rightPath || args?.leftPath || "";
+      return target ? { target: String(target), summary: `docs_compare: ${args?.leftPath || ""} vs ${args?.rightPath || ""}` } : null;
+    }
+    case "organize_plan": {
+      const planId = result?.data?.planId;
+      return planId ? { target: String(planId), summary: `organize_plan: ${planId}` } : null;
+    }
+    case "organize_execute": {
+      const batchId = result?.data?.batchId;
+      return batchId ? { target: String(batchId), summary: `organize_execute: ${batchId}` } : null;
+    }
+    case "workflow_create": {
+      const id = result?.data?.workflowId;
+      return id ? { target: String(id), summary: `workflow_create: ${id}` } : null;
+    }
+    case "remind": {
+      const label = args?.text ?? args?.message;
+      return label ? { target: String(label), summary: `remind: ${label}` } : null;
+    }
     case "cancel_reminder":
       return args?.query ? { target: String(args.query), summary: `cancel_reminder: ${args.query}` } : null;
     case "schedule": {
