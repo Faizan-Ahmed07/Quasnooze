@@ -76,6 +76,19 @@ test("collectSystemDiagnostics returns real host info without fabricating GPU or
   assert.ok(diag.recommendation.model);
 });
 
+test("collectSystemDiagnostics({ includeGpu: false }) skips cold GPU probe cleanly", async () => {
+  const fresh = await import(`../src/onboarding.js?nogpu=${Date.now()}`);
+  const diag = await fresh.collectSystemDiagnostics({
+    config: { dataDir: tmpdir(), ollamaUrl: "http://127.0.0.1:19999", voiceStream: false, voiceStreamUrl: "", whisperUrl: "" },
+    calibration: { localOnly: true },
+    rootDir: process.cwd(),
+    includeGpu: false,
+  });
+  assert.equal(diag.gpu.skipped, true);
+  assert.equal(diag.gpu.detected, false);
+  assert.equal(diag.deterministicReady, true);
+});
+
 test("onboarding HTTP endpoints persist state, sync privacy, and refuse unconsented model pulls", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "qz-onb-"));
   const prevData = process.env.PINCH_DATA;
