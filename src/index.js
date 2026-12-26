@@ -10,13 +10,13 @@
 import { config } from "./config.js";
 import { startCustomTools } from "./custom-tools.js";
 import { startMacros } from "./macros.js";
-import { createQuasnoozeServer, lanAddresses, status } from "./server.js";
+import { createQuasnoozeServer, lanAddresses, status, workflowStudio } from "./server.js";
 import { startChannels } from "./channels/index.js";
 import { brain } from "./brain.js";
 import { ensureData, pendingReminders } from "./store.js";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { startScheduler } from "./scheduler.js";
+import { startScheduler, registerWorkflowRunner } from "./scheduler.js";
 import { nodeSupport } from "./runtime.js";
 import { startMcpTools } from "./mcp.js";
 import { startWindowsCompanion } from "./windows-companion.js";
@@ -195,9 +195,10 @@ async function main() {
   }
   console.log("");
 
-  // ── scheduler (reminders) ──────────────────────────────────────────────
+  // ── scheduler (reminders + scheduled workflows) ───────────────────────
   // Starts before the channels so a reminder that came due while Quasnooze was
   // off fires as soon as there is something to deliver it to.
+  registerWorkflowRunner((now) => workflowStudio.runDueWorkflows({ now }));
   const scheduler = startScheduler(log);
 
   // ── channels ───────────────────────────────────────────────────────────

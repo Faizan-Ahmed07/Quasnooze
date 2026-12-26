@@ -357,36 +357,111 @@ export function parseTrigger(raw) {
   return { kind: "manual", label: "Manual" };
 }
 
+function zonedWallParts(date, timeZone) {
+  if (!timeZone) {
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hour: date.getHours(),
+      minute: date.getMinutes(),
+      weekday: date.getDay(),
+    };
+  }
+  try {
+    const fmt = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+      hour12: false,
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+    return {
+      year: Number(parts.year),
+      month: Number(parts.month),
+      day: Number(parts.day),
+      hour: Number(parts.hour) % 24,
+      minute: Number(parts.minute),
+      weekday: DAYS.indexOf(String(parts.weekday).toLowerCase().slice(0, 3)),
+    };
+  } catch {
+    return {
+      year: date.getFullYear(),
+      month: date.getMonth() + 1,
+      day: date.getDate(),
+      hour: date.getHours(),
+      minute: date.getMinutes(),
+      weekday: date.getDay(),
+    };
+  }
+}
+
+/**
+ * Convert a wall-clock date/time in `timeZone` to a UTC epoch millisecond timestamp.
+ * Performs two iterations so DST transitions resolve accurately.
+ */
+function zonedWallToUtcMs(year, month, day, hour, minute, timeZone) {
+  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  if (!timeZone) return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+  try {
+    // Verify timezone validity once via Intl
+    Intl.DateTimeFormat(undefined, { timeZone });
+  } catch {
+    return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+  }
+  let ts = guessUtc;
+  for (let i = 0; i < 2; i++) {
+    const p = zonedWallParts(new Date(ts), timeZone);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+    const offset = asUtc - ts;
+    ts = guessUtc - offset;
+  }
+  return ts;
+}
+
 export function computeNextRun(trigger, { enabled = true, fromMs = Date.now(), skipOnce = false } = {}) {
   if (!enabled || !trigger || trigger.kind === "manual" || trigger.kind === "startup" || trigger.kind === "event") {
     return null;
   }
-  const base = new Date(fromMs);
   if (trigger.kind === "once") {
     const t = Date.parse(trigger.at || "");
     return Number.isFinite(t) && t > fromMs ? new Date(t).toISOString() : null;
   }
+  const tz = trigger.timezone || undefined;
+  const base = new Date(fromMs);
+  const start = zonedWallParts(base, tz);
   const mins = Number.isFinite(trigger.minuteOfDay) ? trigger.minuteOfDay : 540;
   const hh = Math.floor(mins / 60);
   const mm = mins % 60;
-  let candidate = new Date(base);
-  candidate.setSeconds(0, 0);
-  candidate.setHours(hh, mm, 0, 0);
 
   if (trigger.kind === "daily") {
-    if (candidate.getTime() <= fromMs) candidate.setDate(candidate.getDate() + 1);
-    if (skipOnce) candidate.setDate(candidate.getDate() + 1);
-    return candidate.toISOString();
+    let skipped = 0;
+    for (let i = 0; i < 4; i++) {
+      const d = new Date(Date.UTC(start.year, start.month - 1, start.day + i));
+      const ts = zonedWallToUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hh, mm, tz);
+      if (ts > fromMs) {
+        if (skipOnce && skipped === 0) { skipped++; continue; }
+        return new Date(ts).toISOString();
+      }
+    }
+    return null;
   }
   if (trigger.kind === "weekdays") {
     const allowed = new Set(trigger.weekdays || [1, 2, 3, 4, 5]);
     let skipped = 0;
-    for (let i = 0; i < 14; i++) {
-      if (candidate.getTime() > fromMs && allowed.has(candidate.getDay())) {
-        if (skipOnce && skipped === 0) { skipped++; }
-        else return candidate.toISOString();
+    for (let i = 0; i < 16; i++) {
+      const d = new Date(Date.UTC(start.year, start.month - 1, start.day + i));
+      const dow = d.getUTCDay();
+      if (!allowed.has(dow)) continue;
+      const ts = zonedWallToUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hh, mm, tz);
+      if (ts > fromMs) {
+        if (skipOnce && skipped === 0) { skipped++; continue; }
+        return new Date(ts).toISOString();
       }
-      candidate.setDate(candidate.getDate() + 1);
     }
     return null;
   }
@@ -394,26 +469,28 @@ export function computeNextRun(trigger, { enabled = true, fromMs = Date.now(), s
     const targetDay = trigger.day ?? 1;
     let skipped = 0;
     for (let i = 0; i < 21; i++) {
-      if (candidate.getTime() > fromMs && candidate.getDay() === targetDay) {
-        if (skipOnce && skipped === 0) { skipped++; }
-        else return candidate.toISOString();
+      const d = new Date(Date.UTC(start.year, start.month - 1, start.day + i));
+      if (d.getUTCDay() !== targetDay) continue;
+      const ts = zonedWallToUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hh, mm, tz);
+      if (ts > fromMs) {
+        if (skipOnce && skipped === 0) { skipped++; continue; }
+        return new Date(ts).toISOString();
       }
-      candidate.setDate(candidate.getDate() + 1);
     }
     return null;
   }
   if (trigger.kind === "monthly") {
     const dom = Math.max(1, Math.min(28, trigger.dayOfMonth || 1));
-    candidate.setDate(dom);
-    if (candidate.getTime() <= fromMs) {
-      candidate.setMonth(candidate.getMonth() + 1);
-      candidate.setDate(dom);
+    let skipped = 0;
+    for (let mOff = 0; mOff < 3; mOff++) {
+      const d = new Date(Date.UTC(start.year, start.month - 1 + mOff, dom));
+      const ts = zonedWallToUtcMs(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hh, mm, tz);
+      if (ts > fromMs) {
+        if (skipOnce && skipped === 0) { skipped++; continue; }
+        return new Date(ts).toISOString();
+      }
     }
-    if (skipOnce) {
-      candidate.setMonth(candidate.getMonth() + 1);
-      candidate.setDate(dom);
-    }
-    return candidate.toISOString();
+    return null;
   }
   return null;
 }
@@ -421,7 +498,7 @@ export function computeNextRun(trigger, { enabled = true, fromMs = Date.now(), s
 /**
  * Natural-language workflow builder (Method A).
  */
-export function parseWorkflowRequest(rawText) {
+export function parseWorkflowRequest(rawText, { defaultTimezone = "" } = {}) {
   const text = String(rawText || "").trim();
   const lower = text.toLowerCase();
   if (!text) {
@@ -436,7 +513,10 @@ export function parseWorkflowRequest(rawText) {
       partialTrigger: scheduleParsed.trigger,
     };
   }
-  const trigger = scheduleParsed.trigger;
+  const resolvedTz = scheduleParsed.trigger.timezone || defaultTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const trigger = scheduleParsed.trigger.kind !== "manual"
+    ? { ...scheduleParsed.trigger, timezone: resolvedTz }
+    : scheduleParsed.trigger;
 
   const steps = [];
   const params = [];
@@ -455,8 +535,10 @@ export function parseWorkflowRequest(rawText) {
     pushStep("memory.list", "Read saved memory", {});
   }
   if (/\b(document|documents|doc|docs|notes|modified|yesterday|invoice|meeting)\b/i.test(lower) && !/\borganiz\w*\b/i.test(lower)) {
-    params.push({ name: "query", type: "search_query", required: false, defaultValue: lower.includes("meeting") ? "meeting" : lower.includes("invoice") ? "invoice" : "project", label: "Search query" });
-    pushStep("docs.search", "Search recent documents", { query: "{{query}}", days: lower.includes("yesterday") ? 2 : 7, limit: 6 }, false);
+    const inferredQuery = lower.includes("meeting") ? "meeting" : lower.includes("invoice") ? "invoice" : /\bproject\b/i.test(lower) ? "project" : "";
+    const inferredDays = lower.includes("yesterday") ? 2 : (/\b(this|last|past)\s+month\b/i.test(lower) ? 30 : 7);
+    params.push({ name: "query", type: "search_query", required: false, defaultValue: inferredQuery, label: "Search query" });
+    pushStep("docs.search", "Search recent documents", { query: "{{query}}", days: inferredDays, limit: 6 }, false);
   }
   if (/\b(compar(?:e|es|ed|ing|ison)|diff|differences|updated version)\b/i.test(lower)) {
     params.push({ name: "leftPath", type: "file", required: true, defaultValue: "", label: "Earlier file path" });
@@ -482,7 +564,7 @@ export function parseWorkflowRequest(rawText) {
     pushStep("summary.build", "Prepare local summary", { title: "Workflow Summary", format: "markdown" }, true);
   }
   if (wantsSaveReport) {
-    params.push({ name: "reportFolder", type: "folder", required: false, defaultValue: "", label: "Approved report folder" });
+    params.push({ name: "reportFolder", type: "folder", required: true, defaultValue: "", label: "Approved report folder" });
     pushStep("report.save", "Save verified summary report", { folder: "{{reportFolder}}", fileName: "workflow-report.md" }, true);
   }
 
@@ -642,7 +724,7 @@ export function createWorkflowEngine({
     return changed;
   }
 
-  function createWorkflow(input, { imported = false } = {}) {
+  function createWorkflow(input, { imported = false, nowMs = Date.now() } = {}) {
     const state = getState();
     if (state.workflows.length >= MAX_WORKFLOWS) {
       throw new Error(`Maximum ${MAX_WORKFLOWS} workflows reached.`);
@@ -654,11 +736,11 @@ export function createWorkflowEngine({
     const trigger = parseTrigger(input?.trigger);
     if (scanForSecrets(input?.description)) throw new Error("Secret-like value detected in workflow description.");
 
-    const now = new Date().toISOString();
+    const now = new Date(nowMs).toISOString();
     // Imported workflows MUST remain disabled until explicitly reviewed.
     const enabled = imported ? false : Boolean(input?.enabled);
     const wf = {
-      id: `wf-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`,
+      id: `wf-${nowMs.toString(36)}-${randomBytes(3).toString("hex")}`,
       name,
       description: String(input?.description || "").slice(0, 400),
       version: 1,
@@ -672,17 +754,18 @@ export function createWorkflowEngine({
       steps,
       permissions: requiredPermissionsFor(steps),
       lastExecution: null,
+      lastMissedRun: null,
       history: [{ version: 1, at: now, summary: imported ? "Imported (disabled pending review)" : "Created", steps, parameters, trigger }],
       createdAt: now,
       updatedAt: now,
     };
-    wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true }) : null;
+    wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true, fromMs: nowMs }) : null;
     state.workflows.push(wf);
     persist(state);
     return wf;
   }
 
-  function updateWorkflow(id, patch, summary = "Updated workflow") {
+  function updateWorkflow(id, patch, summary = "Updated workflow", { nowMs = Date.now() } = {}) {
     const state = getState();
     const wf = state.workflows.find((w) => w.id === id);
     if (!wf) throw new Error("Workflow not found.");
@@ -718,13 +801,13 @@ export function createWorkflowEngine({
     }
     if (typeof patch.skipNextRun === "boolean") wf.skipNextRun = patch.skipNextRun;
 
-    const now = new Date().toISOString();
+    const now = new Date(nowMs).toISOString();
     if (structural) {
       wf.version = (wf.version || 1) + 1;
       wf.history = [...(wf.history || []), { version: wf.version, at: now, summary: String(summary).slice(0, 120), steps: wf.steps, parameters: wf.parameters, trigger: wf.trigger }].slice(-MAX_VERSIONS);
       wf.status = "READY";
     }
-    wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true, skipOnce: wf.skipNextRun }) : null;
+    wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true, fromMs: nowMs, skipOnce: wf.skipNextRun }) : null;
     wf.updatedAt = now;
     persist(state);
     return wf;
@@ -937,12 +1020,14 @@ export function createWorkflowEngine({
       case "docs.compare": {
         if (!services.docCompare) return { ok: false, verified: false, error: "Document compare unavailable." };
         const diff = await services.docCompare({ leftPath: String(args.leftPath || ""), rightPath: String(args.rightPath || "") });
+        const addedCount = Array.isArray(diff?.added) ? diff.added.length : (Number(diff?.addedCount) || 0);
+        const removedCount = Array.isArray(diff?.removed) ? diff.removed.length : (Number(diff?.removedCount) || 0);
         return {
           ok: true,
           verified: true,
-          evidence: `Compared documents (+${diff.addedCount ?? 0} / -${diff.removedCount ?? 0} lines).`,
-          summary: `+${diff.addedCount ?? 0} / -${diff.removedCount ?? 0} lines`,
-          data: diff,
+          evidence: `Compared documents (+${addedCount} / -${removedCount} lines).`,
+          summary: diff?.identical ? "Identical" : `+${addedCount} / -${removedCount} lines`,
+          data: { ...diff, addedCount, removedCount },
         };
       }
       case "organize.plan": {
@@ -1100,6 +1185,7 @@ export function createWorkflowEngine({
     resumeExecutionId = null,
     idempotencyKey = "",
     executionId: requestedExecutionId = "",
+    nowMs = Date.now(),
   }) {
     const state = getState();
     reconcileInterruptedExecutions(state);
@@ -1380,13 +1466,173 @@ export function createWorkflowEngine({
     wf.status = finalStatus === "VERIFIED" ? "READY" : finalStatus;
     if (triggerSource === "schedule") {
       wf.skipNextRun = false;
-      wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true }) : null;
+      wf.nextRunAt = wf.enabled && !state.schedulesPaused ? computeNextRun(wf.trigger, { enabled: true, fromMs: nowMs }) : null;
     }
     persist(state);
     return exec;
     } finally {
       if (triggerKey && !resumeExecutionId) activeTriggerKeys.delete(triggerKey);
     }
+  }
+
+  /**
+   * Evaluate and run scheduled workflows that are due at `now`.
+   *
+   * Missed-run policy ("skip_and_record"):
+   *   If a scheduled occurrence is older than `graceMs`, do NOT automatically
+   *   replay stale or potentially consequential actions. Record the missed
+   *   occurrence on the workflow and advance `nextRunAt` strictly past `now`.
+   *
+   * Duplicate & crash safety:
+   *   Uses a deterministic occurrence idempotency key (`sched:<wfId>:<ver>:<dueIso>`).
+   *   Any occurrence already recorded as completed, in_flight, or recovery_required
+   *   is never executed a second time automatically.
+   */
+  async function runDueWorkflows({ now = new Date(), graceMs = 15 * 60_000 } = {}) {
+    const nowMs = now instanceof Date ? now.getTime() : Number(now);
+    const nowIso = new Date(nowMs).toISOString();
+    const state = getState();
+    reconcileInterruptedExecutions(state);
+    if (state.schedulesPaused) return [];
+
+    const outcomes = [];
+    let stateMutated = false;
+
+    for (const wf of state.workflows) {
+      if (!wf.enabled) continue;
+      if (!wf.trigger || ["manual", "startup", "event"].includes(wf.trigger.kind)) continue;
+
+      if (!wf.nextRunAt) {
+        const fromMs = Date.parse(wf.updatedAt || wf.createdAt || "") || nowMs;
+        wf.nextRunAt = computeNextRun(wf.trigger, { enabled: true, fromMs, skipOnce: wf.skipNextRun });
+        stateMutated = true;
+      }
+      if (!wf.nextRunAt) continue;
+
+      const dueMs = Date.parse(wf.nextRunAt);
+      if (!Number.isFinite(dueMs) || nowMs < dueMs) continue;
+
+      const dueIso = new Date(dueMs).toISOString();
+      const occurrenceKey = `sched:${wf.id}:v${wf.version}:${dueIso}`;
+
+      // Respect explicit skip-next-run flag
+      if (wf.skipNextRun) {
+        wf.skipNextRun = false;
+        wf.nextRunAt = computeNextRun(wf.trigger, { enabled: true, fromMs: nowMs });
+        state.triggerRecords[occurrenceKey] = {
+          triggerKey: occurrenceKey,
+          executionId: null,
+          workflowId: wf.id,
+          workflowVersion: wf.version,
+          status: "skipped",
+          startedAt: nowIso,
+          finishedAt: nowIso,
+        };
+        stateMutated = true;
+        outcomes.push({ workflowId: wf.id, dueAt: dueIso, status: "skipped", reason: "skipNextRun was set." });
+        continue;
+      }
+
+      // Never auto-replay an interrupted/uncertain execution
+      if (wf.lastExecution?.status === "RECOVERY_REQUIRED" || wf.status === "RECOVERY_REQUIRED") {
+        outcomes.push({
+          workflowId: wf.id,
+          dueAt: dueIso,
+          status: "recovery_required",
+          skipped: true,
+          reason: "Previous execution requires manual recovery; refusing automatic scheduled replay.",
+        });
+        continue;
+      }
+
+      const prior = state.triggerRecords[occurrenceKey];
+      if (prior && ["in_flight", "completed", "recovery_required", "skipped"].includes(prior.status)) {
+        // Advance nextRunAt so we don't re-evaluate this already-handled occurrence forever
+        wf.nextRunAt = computeNextRun(wf.trigger, { enabled: true, fromMs: Math.max(nowMs, dueMs) });
+        stateMutated = true;
+        outcomes.push({
+          workflowId: wf.id,
+          dueAt: dueIso,
+          status: "duplicate",
+          skipped: true,
+          priorStatus: prior.status,
+          priorExecutionId: prior.executionId || null,
+        });
+        continue;
+      }
+
+      // Missed-run policy: do NOT auto-replay occurrences past the grace window
+      if (nowMs > dueMs + graceMs) {
+        wf.lastMissedRun = {
+          dueAt: dueIso,
+          detectedAt: nowIso,
+          lateMs: nowMs - dueMs,
+          policy: "skip_and_record",
+          reason: "Missed schedule grace window; not automatically replayed.",
+        };
+        state.triggerRecords[occurrenceKey] = {
+          triggerKey: occurrenceKey,
+          executionId: null,
+          workflowId: wf.id,
+          workflowVersion: wf.version,
+          status: "missed",
+          startedAt: nowIso,
+          finishedAt: nowIso,
+        };
+        wf.nextRunAt = computeNextRun(wf.trigger, { enabled: true, fromMs: nowMs });
+        stateMutated = true;
+        outcomes.push({ workflowId: wf.id, dueAt: dueIso, status: "missed", skipped: true, lateMs: nowMs - dueMs });
+        continue;
+      }
+
+      // Persist any prior housekeeping mutations before launching executeWorkflow (which reads fresh state)
+      if (stateMutated) {
+        persist(state);
+        stateMutated = false;
+      }
+
+      try {
+        const exec = await executeWorkflow({
+          workflowId: wf.id,
+          triggerSource: "schedule",
+          approved: false,
+          idempotencyKey: occurrenceKey,
+          nowMs: Math.max(nowMs, dueMs),
+        });
+        outcomes.push({
+          workflowId: wf.id,
+          dueAt: dueIso,
+          status: exec?.skipped ? "skipped" : exec?.status,
+          executionId: exec?.executionId || null,
+          verified: Boolean(exec?.verified),
+          skipped: Boolean(exec?.skipped),
+          duplicate: Boolean(exec?.duplicate),
+        });
+      } catch (err) {
+        // Missing required parameters or drifted workflow: record failure & advance past this occurrence
+        const fresh = getState();
+        const targetWf = fresh.workflows.find((w) => w.id === wf.id);
+        if (targetWf) {
+          targetWf.lastExecution = { executionId: null, status: "FAILED", at: nowIso, verified: false, error: err.message };
+          targetWf.nextRunAt = computeNextRun(targetWf.trigger, { enabled: true, fromMs: Math.max(nowMs, dueMs) });
+        }
+        fresh.triggerRecords[occurrenceKey] = {
+          triggerKey: occurrenceKey,
+          executionId: null,
+          workflowId: wf.id,
+          workflowVersion: wf.version,
+          status: "failed",
+          startedAt: nowIso,
+          finishedAt: nowIso,
+          error: err.message,
+        };
+        persist(fresh);
+        outcomes.push({ workflowId: wf.id, dueAt: dueIso, status: "failed", error: err.message });
+      }
+    }
+
+    if (stateMutated) persist(state);
+    return outcomes;
   }
 
   function controlRun(executionId, action) {
@@ -1403,7 +1649,7 @@ export function createWorkflowEngine({
     return { ok: false, message: "Use cancel or pause." };
   }
 
-  function getOverview() {
+  function getOverview({ nowMs = Date.now() } = {}) {
     const state = getState();
     reconcileInterruptedExecutions(state);
     return {
@@ -1415,7 +1661,11 @@ export function createWorkflowEngine({
       teachingSession,
       workflows: state.workflows.map((w) => ({
         ...w,
-        nextRunAt: w.enabled && !state.schedulesPaused ? computeNextRun(w.trigger, { enabled: true, skipOnce: w.skipNextRun }) : null,
+        nextRunAt: w.enabled && !state.schedulesPaused
+          ? (w.nextRunAt && Date.parse(w.nextRunAt) > nowMs - 15 * 60_000
+            ? w.nextRunAt
+            : computeNextRun(w.trigger, { enabled: true, fromMs: nowMs, skipOnce: w.skipNextRun }))
+          : null,
       })),
       executions: [...state.executions].reverse().slice(0, 60),
       triggerRecordCount: Object.keys(state.triggerRecords || {}).length,
@@ -1438,6 +1688,7 @@ export function createWorkflowEngine({
     stopTeaching,
     checkDrift,
     executeWorkflow,
+    runDueWorkflows,
     controlRun,
     reconcileInterruptedExecutions,
     parseWorkflowRequest,
