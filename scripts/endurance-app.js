@@ -25,7 +25,7 @@
  */
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtempSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, statSync, existsSync, openSync, fstatSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -278,12 +278,14 @@ function collectPerStoreMetrics(dataDir) {
   const out = {};
   for (const name of TRACKED_STORE_FILES) {
     const full = join(dataDir, name);
+    let fd = null;
     try {
-      const st = statSync(full);
+      fd = openSync(full, "r");
+      const st = fstatSync(fd);
       let records = null;
-      if (st.size <= 5 * 1024 * 1024) {
+      if (st.isFile() && st.size <= 5 * 1024 * 1024) {
         try {
-          const parsed = JSON.parse(readFileSync(full, "utf8"));
+          const parsed = JSON.parse(readFileSync(fd, "utf8"));
           if (Array.isArray(parsed)) records = parsed.length;
           else if (parsed && typeof parsed === "object") {
             if (Array.isArray(parsed.executions) || Array.isArray(parsed.workflows)) {
@@ -304,6 +306,10 @@ function collectPerStoreMetrics(dataDir) {
       out[name] = { bytes: st.size, records };
     } catch {
       out[name] = { bytes: 0, records: 0 };
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
     }
   }
   return out;

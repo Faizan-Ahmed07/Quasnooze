@@ -33,8 +33,6 @@ export function ensureData() {
  * that parses back. A caller that gets either wrong fails here, loudly, instead
  * of writing something unexpected somewhere unexpected.
  */
-const ensuredDirs = new Set();
-
 function atomicWrite(path, text, { validated = false } = {}) {
   const target = resolve(String(path));
   if (!isInside(resolve(DATA), target)) {
@@ -49,26 +47,10 @@ function atomicWrite(path, text, { validated = false } = {}) {
     JSON.parse(text);
   }
 
-  const dir = dirname(target);
-  if (!ensuredDirs.has(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    ensuredDirs.add(dir);
-  }
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   const tmp = `${target}.${process.pid}.tmp`;
-  const openTemp = () => {
-    try {
-      return openSync(tmp, "w", 0o600);
-    } catch (err) {
-      if (err?.code === "ENOENT") {
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        ensuredDirs.add(dir);
-        return openSync(tmp, "w", 0o600);
-      }
-      throw err;
-    }
-  };
   try {
-    const fd = openTemp();
+    const fd = openSync(tmp, "w", 0o600);
     try {
       if (process.platform !== "win32") {
         try { fchmodSync(fd, 0o600); } catch { /* filesystem ACLs handle user ownership */ }
@@ -805,7 +787,7 @@ export function loadReminders() {
 }
 
 function writeReminders(list) {
-  atomicWrite(REMINDERS_FILE, JSON.stringify(list.slice(-500)), { validated: true });
+  atomicWrite(REMINDERS_FILE, JSON.stringify(list.slice(-500), null, 2), { validated: true });
   return list;
 }
 
