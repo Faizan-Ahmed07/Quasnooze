@@ -7,7 +7,7 @@
  * a silently wrong reminder is worse than a refused one.
  */
 
-import { validateTimeZone, zonedWallParts, zonedWallToUtcDetailed } from "./timezone.js";
+import { validateTimeZone, zonedOffsetLabel, zonedWallParts, zonedWallToUtcDetailed } from "./timezone.js";
 
 const UNIT_MS = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
@@ -169,6 +169,17 @@ export function parseWhen(phrase, now = new Date(), opts = {}) {
     };
   const nowYmd = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
 
+  // ── explicit offset ISO timestamp first: "2026-11-01T01:30-04:00", "2026-11-01T05:30:00Z" ──
+  const isoOffset = /\b(\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,3})?(?:z|[+-]\d{2}:?\d{2}))\b/i.exec(raw);
+  if (isoOffset) {
+    const normalized = isoOffset[1].replace(" ", "T").toUpperCase();
+    const at = new Date(normalized);
+    if (!Number.isNaN(at.getTime()) && at.getTime() > now.getTime()) {
+      return { at, kind: "absolute_offset", phrase: raw, ...(tz ? { timeZone: tz } : {}) };
+    }
+    return null;
+  }
+
   // ── absolute ISO-ish first: "2026-11-05", "2026-11-05 14:30" ──
   // Must be checked before the loose clock matcher, which would otherwise read
   // the year "2026" as the hour "20". Also validate exact Y/M/D so JS does not
@@ -316,4 +327,62 @@ export function formatClock(date, timeZone) {
   } catch {
     return date.toISOString();
   }
+}
+
+/** "1 Nov, 1:30 am (UTC-04:00)" — unambiguously differentiates DST repeated times. */
+export function formatClockWithOffset(date, timeZone) {
+  try {
+    const base = formatClock(date, timeZone);
+    const offset = zonedOffsetLabel(date.getTime(), timeZone);
+    const label = offset === "Z" ? "UTC" : `UTC${offset.slice(0, 3)}:${offset.slice(3)}`;
+    return `${base} (${label})`;
+  } catch {
+    return date.toISOString();
+  }
+}
+
+/**
+ * Detect whether a phrase targeted a nonexistent wall-clock time inside a DST
+ * spring-forward gap in `opts.timeZone`, so callers can offer actionable
+ * alternatives rather than a generic "could not understand" message.
+ */
+export function detectDstGap(phrase, now = new Date(), opts = {}) {
+  const tz = validateTimeZone(opts?.timeZone);
+  if (!tz) return null;
+  const raw = String(phrase || "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!raw) return null;
+
+  const nowParts = zonedWallParts(now.getTime(), tz);
+  const nowYmd = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
+
+  let target = null;
+  const iso = /(\d{4})-(\d{2})-(\d{2})(?:[ t](\d{1,2}):(\d{2}))?/.exec(raw);
+  if (iso && iso[4] !== undefined) {
+    target = { year: Number(iso[1]), month: Number(iso[2]), day: Number(iso[3]), h: Number(iso[4]), m: Number(iso[5]) };
+  } else if (/\btomorrow\b/.test(raw)) {
+    const clock = parseClock(raw.replace(/\btomorrow\b/, ""));
+    if (clock) target = { ...addCalendarDays(nowYmd, 1), ...clock };
+  } else if (/\bday after tomorrow\b/.test(raw)) {
+    const clock = parseClock(raw.replace(/\bday after tomorrow\b/, ""));
+    if (clock) target = { ...addCalendarDays(nowYmd, 2), ...clock };
+  } else {
+    const atMatch = /\b(?:at|by)\s+(\S.*)$/.exec(raw);
+    const src = atMatch ? atMatch[1] : raw;
+    if (/(\d{1,2}:\d{2})|(\d{1,2}\s*(?:am|pm))\b/.test(src)) {
+      const clock = parseClock(src);
+      if (clock) target = { ...nowYmd, ...clock };
+    }
+  }
+  if (!target) return null;
+  const det = zonedWallToUtcDetailed(target.year, target.month, target.day, target.h, target.m, 0, tz);
+  if (!det.dstGap) return null;
+  const earlierMs = det.utcMs - 30 * 60_000;
+  const laterMs = det.utcMs + 60 * 60_000;
+  return {
+    timeZone: tz,
+    wallTime: `${String(target.h).padStart(2, "0")}:${String(target.m).padStart(2, "0")}`,
+    date: `${target.year}-${String(target.month).padStart(2, "0")}-${String(target.day).padStart(2, "0")}`,
+    suggestedEarlier: formatClockWithOffset(new Date(earlierMs), tz),
+    suggestedLater: formatClockWithOffset(new Date(laterMs), tz),
+  };
 }
