@@ -575,21 +575,25 @@ function readJsonFile(filePath, fallback) {
     })).json();
     assert.equal(bPause.execution.status, 'AWAITING_APPROVAL');
 
-    // Duplicate trigger prevention
+    // Duplicate trigger prevention (durable idempotency guard)
     const bDup = await (await fetch(`${base}/api/workflows/${encodeURIComponent(savedWorkflowId)}/run`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ params: replayParams, approved: false, idempotencyKey: 'e2e-project-b-run-1' }),
     })).json();
-    assert.equal(bDup.execution.id, bPause.execution.id, 'idempotencyKey must prevent duplicate execution');
+    assert.equal(bDup.execution.skipped, true, 'duplicate trigger must be skipped');
+    assert.equal(bDup.execution.duplicate, true, 'duplicate trigger must flag duplicate: true');
+    assert.equal(bDup.execution.priorExecutionId, bPause.execution.executionId, 'duplicate trigger must reference priorExecutionId');
 
-    // Conflict detection: externally edit b-plan-v2.md before approving replay
+    // Conflict detection: externally edit b-plan-v2.md before approving resumed execution
     fs.writeFileSync(path.join(projectBDir, 'b-plan-v2.md'), '# Project B v2 EXTERNAL EDIT\nBudget: $9,999\n');
     const bExec = await (await fetch(`${base}/api/workflows/${encodeURIComponent(savedWorkflowId)}/run`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ params: replayParams, approved: true, resumeExecutionId: bPause.execution.id }),
+      body: JSON.stringify({ params: replayParams, approved: true, resumeExecutionId: bPause.execution.executionId }),
     })).json();
+    const bOrgStep = bExec.execution?.stepResults?.find((s) => s.action === 'organize.execute');
+    assert.match(bOrgStep?.evidence || '', /skipped 1/i, `expected skipped 1 on conflict, got: ${bOrgStep?.evidence}`);
     assert.equal(fs.readFileSync(path.join(projectBDir, 'b-plan-v2.md'), 'utf8'), '# Project B v2 EXTERNAL EDIT\nBudget: $9,999\n', 'external edit must be preserved on conflict');
     assert.equal(fs.existsSync(path.join(projectBDir, 'b-notes.csv')), true, '.csv must remain excluded in root');
     assert.ok(bExec.execution.status, 'replayed workflow returned execution receipt');
