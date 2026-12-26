@@ -582,24 +582,40 @@ export function createDocumentLibrary({ loadState, saveState }) {
    * Refuses weak vocabulary overlap with coverage gate so unanswerable queries
    * honestly return zero hits.
    */
-  async function search({ query, ext = "", days = 0, folderId = "", limit = 8 } = {}) {
+  async function search({ query, ext = "", days = 0, startMs = 0, endMs = 0, folderId = "", limit = 8 } = {}) {
     const t0 = Date.now();
     const q = String(query || "").trim();
-    if (!q && !days && !ext) throw new Error("Enter a search query or choose a filter.");
+    const hasStart = Number.isFinite(Number(startMs)) && Number(startMs) > 0;
+    const hasEnd = Number.isFinite(Number(endMs)) && Number(endMs) > 0;
+    if (!q && !days && !ext && !hasStart && !hasEnd) throw new Error("Enter a search query or choose a filter.");
     const state = getState();
     if (!state.paused && docs.size === 0 && state.folders.length > 0) {
       await reindex();
     }
 
-    const cutoffMs = Number(days) > 0 ? Date.now() - Number(days) * 86_400_000 : 0;
+    const cutoffMs = !hasStart && Number(days) > 0 ? Date.now() - Number(days) * 86_400_000 : 0;
+    const rangeStartMs = hasStart ? Number(startMs) : cutoffMs;
+    const rangeEndMs = hasEnd ? Number(endMs) : 0;
     const extFilter = ext ? (ext.startsWith(".") ? ext.toLowerCase() : `.${ext.toLowerCase()}`) : "";
+    const checkFreshMtime = Boolean(rangeStartMs || rangeEndMs);
 
-    const eligibleDocs = [...docs.values()].filter((d) => {
-      if (folderId && d.folderId !== folderId) return false;
-      if (extFilter && d.ext !== extFilter) return false;
-      if (cutoffMs && d.mtimeMs < cutoffMs) return false;
-      return true;
-    });
+    const eligibleDocs = [];
+    for (const d of docs.values()) {
+      if (folderId && d.folderId !== folderId) continue;
+      if (extFilter && d.ext !== extFilter) continue;
+      let effectiveMtimeMs = d.mtimeMs;
+      if (checkFreshMtime) {
+        try {
+          effectiveMtimeMs = statSync(d.path).mtimeMs;
+        } catch {
+          docs.delete(d.path);
+          continue;
+        }
+      }
+      if (rangeStartMs && effectiveMtimeMs < rangeStartMs) continue;
+      if (rangeEndMs && effectiveMtimeMs > rangeEndMs) continue;
+      eligibleDocs.push(effectiveMtimeMs === d.mtimeMs ? d : { ...d, mtimeMs: effectiveMtimeMs, modifiedAt: new Date(effectiveMtimeMs).toISOString() });
+    }
 
     // Metadata/date-only listing (e.g. "documents modified during the previous week")
     if (!q) {

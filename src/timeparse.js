@@ -7,6 +7,8 @@
  * a silently wrong reminder is worse than a refused one.
  */
 
+import { validateTimeZone, zonedWallParts, zonedWallToUtcDetailed } from "./timezone.js";
+
 const UNIT_MS = {
   s: 1000, sec: 1000, secs: 1000, second: 1000, seconds: 1000,
   m: 60_000, min: 60_000, mins: 60_000, minute: 60_000, minutes: 60_000,
@@ -112,6 +114,27 @@ function atClock(base, { h, m }) {
   return d;
 }
 
+function addCalendarDays(ymd, delta) {
+  const dt = new Date(Date.UTC(ymd.year, ymd.month - 1, ymd.day + delta));
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() + 1, day: dt.getUTCDate() };
+}
+
+function buildResult({ year, month, day, h, m }, kind, raw, tz) {
+  if (!tz) {
+    const at = new Date(year, month - 1, day, h, m, 0, 0);
+    return { at, kind, phrase: raw };
+  }
+  const det = zonedWallToUtcDetailed(year, month, day, h, m, 0, tz);
+  if (det.dstGap) return null; // Refuse nonexistent DST spring-forward wall times
+  return {
+    at: new Date(det.utcMs),
+    kind,
+    phrase: raw,
+    timeZone: tz,
+    ...(det.dstAmbiguous ? { ambiguous: true, secondAt: new Date(det.secondUtcMs) } : {}),
+  };
+}
+
 function hasExplicitClockAttempt(text) {
   return /\b(?:at|by)\s+(\S+)|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)\b|\b(?:half|quarter)\s+(?:past|to)\b|\b(?:noon|midnight)\b/i.test(text);
 }
@@ -119,11 +142,32 @@ function hasExplicitClockAttempt(text) {
 /**
  * @param {string} phrase e.g. "in 30 minutes", "tomorrow at 9", "18:30"
  * @param {Date} now reference point (defaults to real now)
- * @returns {{at: Date, kind: string, phrase: string}|null}
+ * @param {{timeZone?: string}} [opts] optional explicit IANA timezone (fails closed if invalid)
+ * @returns {{at: Date, kind: string, phrase: string, timeZone?: string, ambiguous?: boolean, secondAt?: Date}|null}
  */
-export function parseWhen(phrase, now = new Date()) {
+export function parseWhen(phrase, now = new Date(), opts = {}) {
   const raw = String(phrase || "").toLowerCase().replace(/\s+/g, " ").trim();
   if (!raw) return null;
+
+  let tz = undefined;
+  if (opts && opts.timeZone !== undefined && opts.timeZone !== null && opts.timeZone !== "") {
+    const valid = validateTimeZone(opts.timeZone);
+    if (!valid) return null;
+    tz = valid;
+  }
+
+  const nowParts = tz
+    ? zonedWallParts(now.getTime(), tz)
+    : {
+      year: now.getFullYear(),
+      month: now.getMonth() + 1,
+      day: now.getDate(),
+      hour: now.getHours(),
+      minute: now.getMinutes(),
+      second: now.getSeconds(),
+      weekday: now.getDay(),
+    };
+  const nowYmd = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
 
   // ── absolute ISO-ish first: "2026-11-05", "2026-11-05 14:30" ──
   // Must be checked before the loose clock matcher, which would otherwise read
@@ -137,11 +181,12 @@ export function parseWhen(phrase, now = new Date()) {
     const hour = iso[4] !== undefined ? Number(iso[4]) : 9;
     const min = iso[5] !== undefined ? Number(iso[5]) : 0;
     if (month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 || hour > 23 || min < 0 || min > 59) return null;
-    const at = new Date(year, month - 1, day, hour, min, 0, 0);
-    if (Number.isNaN(at.getTime())) return null;
-    if (at.getFullYear() !== year || at.getMonth() !== month - 1 || at.getDate() !== day) return null;
-    if (at.getTime() <= now.getTime()) return null;
-    return { at, kind: "absolute", phrase: raw };
+    const checkCal = new Date(Date.UTC(year, month - 1, day));
+    if (checkCal.getUTCFullYear() !== year || checkCal.getUTCMonth() !== month - 1 || checkCal.getUTCDate() !== day) return null;
+    const res = buildResult({ year, month, day, h: hour, m: min }, "absolute", raw, tz);
+    if (!res || Number.isNaN(res.at.getTime())) return null;
+    if (res.at.getTime() <= now.getTime()) return null;
+    return res;
   }
 
   // ── relative: "in 30 minutes", "in 2h", "in an hour", "in half an hour" ──
@@ -149,14 +194,14 @@ export function parseWhen(phrase, now = new Date()) {
     const half = /\bin\s+(?:an?\s+)?half\s+(?:an?\s+)?(hours?|minutes?|mins?|days?|weeks?)\b/.exec(raw);
     if (half) {
       const unit = UNIT_MS[half[1]] || UNIT_MS[half[1].replace(/s$/, "")];
-      if (unit) return { at: new Date(now.getTime() + 0.5 * unit), kind: "relative", phrase: raw };
+      if (unit) return { at: new Date(now.getTime() + 0.5 * unit), kind: "relative", phrase: raw, ...(tz ? { timeZone: tz } : {}) };
     }
     const rel = /\bin\s+(\d+(?:\.\d+)?|an?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty|sixty|ninety)\s*([a-z]+)\b/.exec(raw);
     if (rel) {
       const amount = /^\d/.test(rel[1]) ? Number(rel[1]) : NUMBER_WORDS[rel[1]];
       const unit = UNIT_MS[rel[2]] || UNIT_MS[rel[2].replace(/s$/, "")];
       if (amount && unit) {
-        return { at: new Date(now.getTime() + amount * unit), kind: "relative", phrase: raw };
+        return { at: new Date(now.getTime() + amount * unit), kind: "relative", phrase: raw, ...(tz ? { timeZone: tz } : {}) };
       }
     }
   }
@@ -170,12 +215,8 @@ export function parseWhen(phrase, now = new Date()) {
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
           : { h: 9, m: 0 };
-    const base = addDays(now, 2);
-    return {
-      at: atClock(base, clock || defaultClock),
-      kind: "day_after_tomorrow",
-      phrase: raw,
-    };
+    const ymd = addCalendarDays(nowYmd, 2);
+    return buildResult({ ...ymd, ...(clock || defaultClock) }, "day_after_tomorrow", raw, tz);
   }
 
   // ── "tomorrow", "tomorrow at 9am", "tomorrow evening at six" ──
@@ -187,25 +228,24 @@ export function parseWhen(phrase, now = new Date()) {
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
           : { h: 9, m: 0 };
-    const base = addDays(now, 1);
-    return {
-      at: atClock(base, clock || defaultClock),
-      kind: "tomorrow",
-      phrase: raw,
-    };
+    const ymd = addCalendarDays(nowYmd, 1);
+    return buildResult({ ...ymd, ...(clock || defaultClock) }, "tomorrow", raw, tz);
   }
 
   // ── "tonight", "tonight at 8", "this evening at six" ──
   if (/\b(?:tonight|this evening|this afternoon|this morning)\b/.test(raw)) {
     const clock = parseClock(raw);
     if (!clock && hasExplicitClockAttempt(raw)) return null;
-    const defaultClock = /\bafternoon\b/.test(raw) ? { h: 14, m: 0 }
+    const defaultClock = /\bafternoon\b/.test(restOr(raw)) ? { h: 14, m: 0 }
       : /\bmorning\b/.test(raw) ? { h: 9, m: 0 }
         : /\btonight\b/.test(raw) ? { h: 20, m: 0 }
           : { h: 18, m: 0 };
-    let at = atClock(now, clock || defaultClock);
-    if (at.getTime() <= now.getTime()) at = addDays(at, 1);
-    return { at, kind: "daypart", phrase: raw };
+    const chosen = clock || defaultClock;
+    let res = buildResult({ ...nowYmd, ...chosen }, "daypart", raw, tz);
+    if (res && res.at.getTime() <= now.getTime()) {
+      res = buildResult({ ...addCalendarDays(nowYmd, 1), ...chosen }, "daypart", raw, tz);
+    }
+    return res;
   }
 
   // ── weekdays: "next Friday at 10 AM", "this Monday", "on Wednesday at 4pm", "Friday" ──
@@ -213,7 +253,7 @@ export function parseWhen(phrase, now = new Date()) {
   if (wdMatch) {
     const qualifier = wdMatch[1] || "";
     const targetDow = WEEKDAYS[wdMatch[2]];
-    let delta = (targetDow - now.getDay() + 7) % 7;
+    let delta = (targetDow - nowParts.weekday + 7) % 7;
     if (delta === 0) delta = 7;
     if (qualifier === "next" && delta <= 2) delta += 7;
     const rest = raw.replace(wdMatch[0], "");
@@ -223,28 +263,31 @@ export function parseWhen(phrase, now = new Date()) {
       : /\bafternoon\b/.test(rest) ? { h: 14, m: 0 }
         : /\bnight\b/.test(rest) ? { h: 21, m: 0 }
           : { h: 9, m: 0 };
-    const base = addDays(now, delta);
-    return {
-      at: atClock(base, clock || defaultClock),
-      kind: "weekday",
-      phrase: raw,
-    };
+    const ymd = addCalendarDays(nowYmd, delta);
+    return buildResult({ ...ymd, ...(clock || defaultClock) }, "weekday", raw, tz);
   }
 
   // ── "at 6pm", "by 18:30", bare "6pm", "noon", "half past six", "quarter to seven" ──
   const atMatch = /\b(?:at|by)\s+(\S.*)$/.exec(raw);
   const clockSource = atMatch ? atMatch[1] : raw;
-  const looksLikeTime = /(\d{1,2}:\d{2})|(\d{1,2}\s*(am|pm))\b|\b(noon|midnight)\b|\b(half|quarter)\s+(past|to)\b/.test(clockSource);
+  const looksLikeTime = /(\d{1,2}:\d{2})|(\d{1,2}\s*(?:am|pm))\b|\b(noon|midnight)\b|\b(half|quarter)\s+(past|to)\b/.test(clockSource);
   if (looksLikeTime) {
     const clock = parseClock(clockSource);
     if (clock) {
-      let at = atClock(now, clock);
-      if (at.getTime() <= now.getTime()) at = addDays(at, 1); // already gone → tomorrow
-      return { at, kind: "clock", phrase: raw };
+      let res = buildResult({ ...nowYmd, ...clock }, "clock", raw, tz);
+      if (!res) return null;
+      if (res.at.getTime() <= now.getTime()) {
+        res = buildResult({ ...addCalendarDays(nowYmd, 1), ...clock }, "clock", raw, tz);
+      }
+      return res;
     }
   }
 
   return null;
+}
+
+function restOr(s) {
+  return s;
 }
 
 /** "in 2 hours 15 minutes" for a human-facing confirmation. */
