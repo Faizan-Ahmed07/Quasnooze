@@ -193,7 +193,9 @@ function getFreeDiskBytes(targetPath) {
   }
 }
 
+let cachedGpuInfo = null;
 function detectGpuBestEffort() {
+  if (cachedGpuInfo) return cachedGpuInfo;
   if (process.platform === "win32") {
     try {
       const out = execFileSync(
@@ -202,12 +204,15 @@ function detectGpuBestEffort() {
         { encoding: "utf8", timeout: 4000, stdio: ["ignore", "pipe", "ignore"] },
       ).trim();
       const names = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      return names.length ? { detected: true, names } : { detected: false, names: [] };
+      cachedGpuInfo = names.length ? { detected: true, names } : { detected: false, names: [] };
+      return cachedGpuInfo;
     } catch {
-      return { detected: false, names: [], note: "GPU probe unavailable" };
+      cachedGpuInfo = { detected: false, names: [], note: "GPU probe unavailable" };
+      return cachedGpuInfo;
     }
   }
-  return { detected: false, names: [], note: "GPU probe runs automatically on Windows 10/11." };
+  cachedGpuInfo = { detected: false, names: [], note: "GPU probe runs automatically on Windows 10/11." };
+  return cachedGpuInfo;
 }
 
 /**
@@ -251,7 +256,7 @@ export async function collectSystemDiagnostics({ config, calibration, rootDir })
   const freeDiskBytes = getFreeDiskBytes(config.dataDir || rootDir);
   const cpus = os.cpus();
   const recommendation = recommendOllamaModel({ totalMemBytes, freeDiskBytes });
-  const ollama = await probeOllama(config.ollamaUrl || "http://127.0.0.1:11434");
+  const ollama = await probeOllama(config.llm?.ollamaUrl || config.ollamaUrl || "http://127.0.0.1:11434");
   const gpu = detectGpuBestEffort();
   const voice = detectVoiceProviders({ config, calibration, rootDir });
 

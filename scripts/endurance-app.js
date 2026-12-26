@@ -1,25 +1,22 @@
 #!/usr/bin/env node
 /**
- * scripts/endurance-app.js — Final Pre-Beta Application Endurance Harness.
+ * scripts/endurance-app.js — Final Pre-Beta Application Endurance Harness (v4).
+ *
+ * Strictly validates --duration=<value> (rejects missing, empty, zero, or invalid
+ * values; never falls back silently to a shorter duration) and enforces that
+ * actual elapsed wall-clock time meets >= 99% of the requested duration.
  *
  * Cleanly separates measurements across:
  *   - backend            (actual Quasnooze backend subprocess via /api/beta/runtime-stats;
- *                         cross-platform Windows + Linux, NO /proc dependency)
+ *                         cross-platform Windows + Linux, NO /proc dependency; reports
+ *                         rssMb, heapUsedMb, heapTotalMb, externalMb, arrayBuffersMb)
  *   - driver             (this Node test-runner process)
  *   - browser            (real Chromium JS heap + navigation latency when Playwright is present, else NOT_MEASURED)
  *   - windowsCompanion   (explicitly NOT_MEASURED unless connected)
  *   - ollamaModelServer  (explicitly NOT_MEASURED unless live Ollama reachable)
  *
- * Exercises every core user pathway inside isolated temp dirs:
- *   - Conversation & multi-page navigation (/index.html, /desktop.html, /beta.html, /documents.html, /organize.html, /workflows.html)
- *   - Task create, toggle/edit, delete
- *   - Reminder create, edit, cancel
- *   - Document folder indexing, search & revoke
- *   - File organization preview & revoke
- *   - Approval-gated flagship workflow: propose, explicit approval rejection, execute, undo, cleanup
- *   - Meaningful cancellations: approval-gated workflow cancel + document search abort
- *   - Mid-run real backend SIGTERM restart & persistence check
- *   - Live demo-to-metrics isolation verification
+ * Also records per-operation latency breakdowns (count, medianMs, p95Ms, maxMs)
+ * so latency spikes are attributable to the exact responsible operation.
  */
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -28,21 +25,62 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer } from "node:net";
 import { performance } from "node:perf_hooks";
+import { pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 
-function parseDurationMs(arg) {
-  const raw = String(arg || "5m").trim().toLowerCase();
+export function parseDurationMs(rawInput) {
+  if (rawInput === undefined || rawInput === null) {
+    throw new Error("Missing required --duration=<value> argument (e.g. --duration=5m, --duration=30m, --duration=2h).");
+  }
+  const raw = String(rawInput).trim().toLowerCase();
+  if (!raw) {
+    throw new Error("Empty --duration= argument. Refusing to fall back to a default duration.");
+  }
   const m = /^(\d+(?:\.\d+)?)(s|m|h)$/.exec(raw);
-  if (!m) throw new Error(`Invalid --duration="${raw}". Use e.g. 15s, 5m, 30m, 2h, 8h.`);
+  if (!m) {
+    throw new Error(`Invalid --duration="${raw}". Use a positive number with unit s, m, or h (e.g. 30s, 5m, 30m, 2h).`);
+  }
   const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new Error(`Invalid --duration="${raw}". Duration must be greater than zero.`);
+  }
   const mult = m[2] === "h" ? 3_600_000 : m[2] === "m" ? 60_000 : 1_000;
-  return Math.max(5_000, Math.round(n * mult));
+  const ms = Math.round(n * mult);
+  if (ms < 5_000) {
+    throw new Error(`Invalid --duration="${raw}". Minimum supported duration is 5s.`);
+  }
+  return ms;
 }
 
-function getDurationArg() {
-  const hit = process.argv.find((a) => a.startsWith("--duration="));
-  return hit ? hit.slice("--duration=".length) : "5m";
+export function getDurationArg(argv = process.argv.slice(2)) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = String(argv[i] ?? "");
+    if (a === "--duration") {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        throw new Error("Missing value after --duration. Provide e.g. --duration=30m.");
+      }
+      return next;
+    }
+    if (a.startsWith("--duration=")) {
+      return a.slice("--duration=".length);
+    }
+  }
+  throw new Error("Missing required --duration=<value> argument (e.g. --duration=5m, --duration=30m, --duration=2h).");
+}
+
+export function checkDurationCompliance(actualWallClockMs, targetMs) {
+  const minRequiredMs = Math.floor(targetMs * 0.99);
+  const ok = actualWallClockMs >= minRequiredMs;
+  return {
+    ok,
+    requestedMs: targetMs,
+    minRequiredMs,
+    actualWallClockMs,
+    ratio: targetMs > 0 ? Math.round((actualWallClockMs / targetMs) * 10000) / 10000 : 0,
+    reason: ok ? "Actual elapsed time met requested duration." : `Actual elapsed time (${actualWallClockMs} ms) fell short of requested duration (${targetMs} ms; min ${minRequiredMs} ms).`,
+  };
 }
 
 function getFreePort() {
@@ -60,6 +98,26 @@ function pct(values, p) {
   if (!values.length) return null;
   const s = [...values].sort((a, b) => a - b);
   return Math.round(s[Math.min(s.length - 1, Math.floor((p / 100) * (s.length - 1)))] * 100) / 100;
+}
+
+function summarizeSeries(values) {
+  if (!values.length) return { count: 0, medianMs: null, p95Ms: null, maxMs: null };
+  return {
+    count: values.length,
+    medianMs: pct(values, 50),
+    p95Ms: pct(values, 95),
+    maxMs: Math.round(Math.max(...values) * 100) / 100,
+  };
+}
+
+function linearSlopePerMin(points, readVal) {
+  const valid = points.filter((s) => typeof readVal(s) === "number" && Number.isFinite(readVal(s)));
+  if (valid.length < 2) return null;
+  const startPt = valid[Math.min(1, valid.length - 1)];
+  const endPt = valid[valid.length - 1];
+  const dMin = (endPt.elapsedSec - startPt.elapsedSec) / 60;
+  if (dMin <= 0) return null;
+  return Math.round(((readVal(endPt) - readVal(startPt)) / dMin) * 100) / 100;
 }
 
 function dirSizeBytes(dir) {
@@ -172,7 +230,7 @@ async function main() {
   const classification = targetMs >= 2 * 3_600_000
     ? "RELEASE_CANDIDATE_ENDURANCE"
     : targetMs >= 30 * 60_000
-      ? "EXTENDED_LOCAL_ENDURANCE"
+      ? "EXTENDED_ENDURANCE_30M_PLUS"
       : targetMs >= 5 * 60_000
         ? "PR_VALIDATION_ENDURANCE_5M"
         : "SMOKE_CHECK_NOT_ENDURANCE";
@@ -193,6 +251,30 @@ async function main() {
   const snapshotIntervalMs = Math.max(5_000, Math.min(60_000, Math.floor(targetMs / 6)));
   const snapshots = [];
   const allLatenciesMs = [];
+  const opBuckets = {
+    nav: [],
+    tasks: [],
+    reminders: [],
+    docsIndex: [],
+    orgPreview: [],
+    flagshipPropose: [],
+    flagshipReject: [],
+    flagshipExecute: [],
+    flagshipUndo: [],
+    flagshipCleanup: [],
+    searchAbort: [],
+    restart: [],
+    browserNav: [],
+  };
+  const recordOp = async (name, fn) => {
+    const o0 = performance.now();
+    try {
+      return await fn();
+    } finally {
+      opBuckets[name].push(Math.round((performance.now() - o0) * 100) / 100);
+    }
+  };
+
   let errors = 0;
   let approvalCancellations = 0;
   let approvalRejectionsVerified = 0;
@@ -206,7 +288,6 @@ async function main() {
   let browserMode = "NOT_MEASURED";
   let browser = null;
   let browserPageVisits = 0;
-  let browserNavLatenciesMs = [];
   let backend = null;
 
   try {
@@ -257,120 +338,135 @@ async function main() {
       try {
         // 1. Conversation & multi-page navigation
         const target = pages[cycles % pages.length];
-        const navRes = await fetch(`${backend.origin}${target}`);
-        if (!navRes.ok) throw new Error(`${target} returned HTTP ${navRes.status}`);
+        await recordOp("nav", async () => {
+          const navRes = await fetch(`${backend.origin}${target}`);
+          if (!navRes.ok) throw new Error(`${target} returned HTTP ${navRes.status}`);
+        });
 
         // 2. Real task CRUD (create → toggle complete → delete)
-        const created = await fetch(`${backend.origin}/api/tasks`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ title: `Endurance task #${cycles}` }),
+        await recordOp("tasks", async () => {
+          const created = await fetch(`${backend.origin}/api/tasks`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ title: `Endurance task #${cycles}` }),
+          });
+          if (!created.ok) throw new Error(`POST /api/tasks HTTP ${created.status}`);
+          const task = await created.json();
+          await fetch(`${backend.origin}/api/tasks`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ id: task.id, done: true }),
+          });
+          await fetch(`${backend.origin}/api/tasks?id=${encodeURIComponent(task.id)}`, { method: "DELETE" });
         });
-        if (!created.ok) throw new Error(`POST /api/tasks HTTP ${created.status}`);
-        const task = await created.json();
-        await fetch(`${backend.origin}/api/tasks`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: task.id, done: true }),
-        });
-        await fetch(`${backend.origin}/api/tasks?id=${encodeURIComponent(task.id)}`, { method: "DELETE" });
 
         // 3. Reminder management (create → edit → cancel)
         if (cycles % 3 === 1) {
-          const futureAt = new Date(Date.now() + 3_600_000).toISOString();
-          const remRes = await fetch(`${backend.origin}/api/reminders`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ text: `Endurance reminder #${cycles}`, at: futureAt }),
+          await recordOp("reminders", async () => {
+            const futureAt = new Date(Date.now() + 3_600_000).toISOString();
+            const remRes = await fetch(`${backend.origin}/api/reminders`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ text: `Endurance reminder #${cycles}`, at: futureAt }),
+            });
+            if (!remRes.ok) throw new Error(`POST /api/reminders HTTP ${remRes.status}`);
+            const rem = await remRes.json();
+            const editRes = await fetch(`${backend.origin}/api/reminders`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ id: rem.id, text: `Endurance reminder edited #${cycles}` }),
+            });
+            if (!editRes.ok) throw new Error(`EDIT /api/reminders HTTP ${editRes.status}`);
+            const cancelRes = await fetch(`${backend.origin}/api/reminders`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ id: rem.id, cancelled: true }),
+            });
+            if (!cancelRes.ok) throw new Error(`CANCEL /api/reminders HTTP ${cancelRes.status}`);
+            remindersExercised += 1;
           });
-          if (!remRes.ok) throw new Error(`POST /api/reminders HTTP ${remRes.status}`);
-          const rem = await remRes.json();
-          const editRes = await fetch(`${backend.origin}/api/reminders`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ id: rem.id, text: `Endurance reminder edited #${cycles}` }),
-          });
-          if (!editRes.ok) throw new Error(`EDIT /api/reminders HTTP ${editRes.status}`);
-          const cancelRes = await fetch(`${backend.origin}/api/reminders`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ id: rem.id, cancelled: true }),
-          });
-          if (!cancelRes.ok) throw new Error(`CANCEL /api/reminders HTTP ${cancelRes.status}`);
-          remindersExercised += 1;
         }
 
         // 4. Document indexing + retrieval + revoke
         if (cycles % 6 === 2) {
-          const addDoc = await fetch(`${backend.origin}/api/documents/folders`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ path: docsFixtureDir, label: "Endurance Docs" }),
+          await recordOp("docsIndex", async () => {
+            const addDoc = await fetch(`${backend.origin}/api/documents/folders`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ path: docsFixtureDir, label: "Endurance Docs" }),
+            });
+            if (addDoc.ok) {
+              const added = await addDoc.json();
+              const qRes = await fetch(`${backend.origin}/api/documents/search?q=Budget`);
+              if (!qRes.ok) throw new Error(`GET /api/documents/search HTTP ${qRes.status}`);
+              await fetch(`${backend.origin}/api/documents/folders?id=${encodeURIComponent(added.folder.id)}`, { method: "DELETE" });
+              docsIndexedCycles += 1;
+            }
           });
-          if (addDoc.ok) {
-            const added = await addDoc.json();
-            const qRes = await fetch(`${backend.origin}/api/documents/search?q=Budget`);
-            if (!qRes.ok) throw new Error(`GET /api/documents/search HTTP ${qRes.status}`);
-            await fetch(`${backend.origin}/api/documents/folders?id=${encodeURIComponent(added.folder.id)}`, { method: "DELETE" });
-            docsIndexedCycles += 1;
-          }
         }
 
         // 5. File organization preview + revoke (zero files moved)
         if (cycles % 6 === 3) {
-          const addOrg = await fetch(`${backend.origin}/api/organize/folders`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ path: orgFixtureDir, label: "Endurance Organize" }),
-          });
-          if (addOrg.ok) {
-            const added = await addOrg.json();
-            const planRes = await fetch(`${backend.origin}/api/organize/plan`, {
+          await recordOp("orgPreview", async () => {
+            const addOrg = await fetch(`${backend.origin}/api/organize/folders`, {
               method: "POST",
               headers: { "content-type": "application/json" },
-              body: JSON.stringify({ folderId: added.folder.id, strategy: "category", excludeExts: [".csv"] }),
+              body: JSON.stringify({ path: orgFixtureDir, label: "Endurance Organize" }),
             });
-            if (!planRes.ok) throw new Error(`POST /api/organize/plan HTTP ${planRes.status}`);
-            await fetch(`${backend.origin}/api/organize/folders?id=${encodeURIComponent(added.folder.id)}`, { method: "DELETE" });
-            organizePreviews += 1;
-          }
+            if (addOrg.ok) {
+              const added = await addOrg.json();
+              const planRes = await fetch(`${backend.origin}/api/organize/plan`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ folderId: added.folder.id, strategy: "category", excludeExts: [".csv"] }),
+              });
+              if (!planRes.ok) throw new Error(`POST /api/organize/plan HTTP ${planRes.status}`);
+              await fetch(`${backend.origin}/api/organize/folders?id=${encodeURIComponent(added.folder.id)}`, { method: "DELETE" });
+              organizePreviews += 1;
+            }
+          });
         }
 
         // 6. Connected flagship workflow: propose → explicit approval rejection / cancel OR execute + undo → cleanup
         if (cycles % 4 === 1) {
-          const prop = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ action: "propose" }),
+          const propJson = await recordOp("flagshipPropose", async () => {
+            const prop = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ action: "propose" }),
+            });
+            return prop.json();
           });
-          const propJson = await prop.json();
           if (propJson.executionId) {
             if (cycles % 8 === 1) {
-              // Explicitly verify unapproved execution is refused before cancelling
-              const rejectRes = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ action: "execute", planId: propJson.executionId, approved: false }),
+              await recordOp("flagshipReject", async () => {
+                const rejectRes = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ action: "execute", planId: propJson.executionId, approved: false }),
+                });
+                if (!rejectRes.ok) approvalRejectionsVerified += 1;
               });
-              if (!rejectRes.ok) approvalRejectionsVerified += 1;
-              await fetch(`${backend.origin}/api/beta/flagship-demo`, { method: "DELETE" });
+              await recordOp("flagshipCleanup", () => fetch(`${backend.origin}/api/beta/flagship-demo`, { method: "DELETE" }));
               approvalCancellations += 1;
             } else {
-              const execRes = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({ action: "execute", planId: propJson.executionId, approved: true }),
+              await recordOp("flagshipExecute", async () => {
+                const execRes = await fetch(`${backend.origin}/api/beta/flagship-demo`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ action: "execute", planId: propJson.executionId, approved: true }),
+                });
+                const execJson = await execRes.json();
+                if (!execJson.report?.allVerified) {
+                  throw new Error(`Flagship workflow verification failed at cycle ${cycles}`);
+                }
               });
-              const execJson = await execRes.json();
-              if (!execJson.report?.allVerified) {
-                throw new Error(`Flagship workflow verification failed at cycle ${cycles}`);
-              }
-              await fetch(`${backend.origin}/api/beta/flagship-demo`, {
+              await recordOp("flagshipUndo", () => fetch(`${backend.origin}/api/beta/flagship-demo`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
                 body: JSON.stringify({ action: "undo" }),
-              });
-              await fetch(`${backend.origin}/api/beta/flagship-demo`, { method: "DELETE" });
+              }));
+              await recordOp("flagshipCleanup", () => fetch(`${backend.origin}/api/beta/flagship-demo`, { method: "DELETE" }));
             }
           }
           const mRes = await fetch(`${backend.origin}/api/beta/metrics`);
@@ -382,41 +478,47 @@ async function main() {
 
         // 7. Meaningful document search cancellation probe
         if (cycles % 5 === 0) {
-          const ac = new AbortController();
-          setTimeout(() => ac.abort(), 1).unref?.();
-          try {
-            await fetch(`${backend.origin}/api/documents/search?q=Budget`, { signal: ac.signal });
-          } catch {
-            searchAborts += 1;
-          }
+          await recordOp("searchAbort", async () => {
+            const ac = new AbortController();
+            setTimeout(() => ac.abort(), 1).unref?.();
+            try {
+              await fetch(`${backend.origin}/api/documents/search?q=Budget`, { signal: ac.signal });
+            } catch {
+              searchAborts += 1;
+            }
+          });
         }
 
         // 8. Real Chromium page visit + JS heap & navigation latency (when Playwright installed)
         let browserSample = null;
         if (browser && cycles % 5 === 1) {
-          const page = await browser.newPage();
-          const b0 = performance.now();
-          const bTarget = ["/beta.html", "/index.html", "/desktop.html", "/workflows.html"][browserPageVisits % 4];
-          await page.goto(`${backend.origin}${bTarget}`, { waitUntil: "domcontentloaded" });
-          const navMs = Math.round((performance.now() - b0) * 100) / 100;
-          browserNavLatenciesMs.push(navMs);
-          browserPageVisits += 1;
-          browserSample = await page.evaluate(() => ({
-            jsHeapUsedMb: performance.memory ? Math.round((performance.memory.usedJSHeapSize / 1048576) * 100) / 100 : null,
-          }));
-          browserSample.navMs = navMs;
-          await page.close();
+          browserSample = await recordOp("browserNav", async () => {
+            const page = await browser.newPage();
+            const b0 = performance.now();
+            const bTarget = ["/beta.html", "/index.html", "/desktop.html", "/workflows.html"][browserPageVisits % 4];
+            await page.goto(`${backend.origin}${bTarget}`, { waitUntil: "domcontentloaded" });
+            const navMs = Math.round((performance.now() - b0) * 100) / 100;
+            browserPageVisits += 1;
+            const sample = await page.evaluate(() => ({
+              jsHeapUsedMb: performance.memory ? Math.round((performance.memory.usedJSHeapSize / 1048576) * 100) / 100 : null,
+            }));
+            sample.navMs = navMs;
+            await page.close();
+            return sample;
+          });
         }
 
         // 9. Mid-run REAL backend process restart & persistence verification
         if (!didMidRestart && performance.now() >= restartAt) {
           didMidRestart = true;
-          await stopBackend(backend.child);
-          backend = await spawnBackend(dataDir, workspaceDir, port);
-          const listRes = await fetch(`${backend.origin}/api/tasks`);
-          const list = await listRes.json();
-          restartVerified = Array.isArray(list) && list.some((t) => t.id === sentinelId);
-          if (!restartVerified) throw new Error("Sentinel task lost across backend restart!");
+          await recordOp("restart", async () => {
+            await stopBackend(backend.child);
+            backend = await spawnBackend(dataDir, workspaceDir, port);
+            const listRes = await fetch(`${backend.origin}/api/tasks`);
+            const list = await listRes.json();
+            restartVerified = Array.isArray(list) && list.some((t) => t.id === sentinelId);
+            if (!restartVerified) throw new Error("Sentinel task lost across backend restart!");
+          });
         }
 
         const dt = performance.now() - c0;
@@ -457,26 +559,31 @@ async function main() {
       await sleep(Math.min(500, Math.max(50, Math.floor(targetMs / 40))));
     }
 
-    const rssPts = snapshots.filter((s) => typeof s.backend?.rssMb === "number");
-    let backendRssSlopeMbPerMin = null;
-    if (rssPts.length >= 2) {
-      const startPt = rssPts[Math.min(1, rssPts.length - 1)];
-      const endPt = rssPts[rssPts.length - 1];
-      const dMin = (endPt.elapsedSec - startPt.elapsedSec) / 60;
-      if (dMin > 0) backendRssSlopeMbPerMin = Math.round(((endPt.backend.rssMb - startPt.backend.rssMb) / dMin) * 100) / 100;
-    }
-
     const finalBackendStatsRes = await fetch(`${backend.origin}/api/beta/runtime-stats`).catch(() => null);
     const finalBackendStats = finalBackendStatsRes?.ok ? await finalBackendStatsRes.json() : null;
 
     const elapsedMs = Math.round(performance.now() - t0);
+    const durationCompliance = checkDurationCompliance(elapsedMs, targetMs);
+    const operationLatencyMs = Object.fromEntries(
+      Object.entries(opBuckets).map(([k, vals]) => [k, summarizeSeries(vals)]),
+    );
+
+    const finalPid = finalBackendStats?.pid ?? null;
+    const postRestartSnapshots = finalPid !== null
+      ? snapshots.filter((s) => s.backend?.pid === finalPid)
+      : snapshots;
+    const rssSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.rssMb);
+    const heapSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.heapUsedMb);
+    const extSlopeSamePid = linearSlopePerMin(postRestartSnapshots, (s) => s.backend?.externalMb);
+
     const report = {
-      schemaVersion: 3,
+      schemaVersion: 4,
       classification,
       platform: process.platform,
       requestedDuration: durationLabel,
       actualWallClockMs: elapsedMs,
       actualWallClockSec: Math.round(elapsedMs / 100) / 10,
+      durationCompliance,
       startedAt,
       completedAt: new Date().toISOString(),
       measurements: {
@@ -508,12 +615,16 @@ async function main() {
       latencyMs: {
         overallMedian: pct(allLatenciesMs, 50),
         overallP95: pct(allLatenciesMs, 95),
-        browserNavMedian: pct(browserNavLatenciesMs, 50),
-        browserNavP95: pct(browserNavLatenciesMs, 95),
+        browserNavMedian: pct(opBuckets.browserNav, 50),
+        browserNavP95: pct(opBuckets.browserNav, 95),
       },
-      backendRssSlopeMbPerMin,
+      operationLatencyMs,
+      backendRssSlopeMbPerMin: rssSlopeSamePid,
+      backendHeapSlopeMbPerMin: heapSlopeSamePid,
+      backendExternalSlopeMbPerMin: extSlopeSamePid,
+      slopeScope: finalPid !== null ? `post_restart_pid_${finalPid}` : "all_snapshots",
       snapshots,
-      status: errors === 0 && restartVerified && demoMetricsIsolated ? "pass" : "fail",
+      status: errors === 0 && restartVerified && demoMetricsIsolated && durationCompliance.ok ? "pass" : "fail",
     };
 
     const outDir = resolve("reports");
@@ -529,7 +640,10 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[endurance] fatal:", err);
-  process.exit(1);
-});
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((err) => {
+    console.error("[endurance] fatal:", err.message || err);
+    process.exit(1);
+  });
+}
