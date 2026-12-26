@@ -40,10 +40,20 @@ test("endurance CLI exits non-zero when --duration is empty, missing, or invalid
   }
 });
 
-test("checkDurationCompliance rejects runs that finish early (e.g. 300s when 30m requested)", () => {
+test("checkDurationCompliance strictly enforces actualWallClockMs >= requested duration (no 1% tolerance)", () => {
   const early = checkDurationCompliance(300_400, 1_800_000);
   assert.equal(early.ok, false);
   assert.match(early.reason, /fell short/);
+
+  const justUnder = checkDurationCompliance(1_799_999, 1_800_000);
+  assert.equal(justUnder.ok, false, "1 ms short of 30m must fail");
+  assert.equal(justUnder.minRequiredMs, 1_800_000);
+
+  const ninetyNinePct = checkDurationCompliance(Math.floor(1_800_000 * 0.99), 1_800_000);
+  assert.equal(ninetyNinePct.ok, false, "99% (29m 42s) must fail strict duration check");
+
+  const exact = checkDurationCompliance(1_800_000, 1_800_000);
+  assert.equal(exact.ok, true);
 
   const ok = checkDurationCompliance(1_800_120, 1_800_000);
   assert.equal(ok.ok, true);

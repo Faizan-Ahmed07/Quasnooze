@@ -4,7 +4,7 @@
  *
  * Strictly validates --duration=<value> (rejects missing, empty, zero, or invalid
  * values; never falls back silently to a shorter duration) and enforces that
- * actual elapsed wall-clock time meets >= 99% of the requested duration.
+ * actual elapsed wall-clock time is >= 100% of the requested duration.
  *
  * Cleanly separates measurements across:
  *   - backend            (actual Quasnooze backend subprocess via /api/beta/runtime-stats;
@@ -71,7 +71,7 @@ export function getDurationArg(argv = process.argv.slice(2)) {
 }
 
 export function checkDurationCompliance(actualWallClockMs, targetMs) {
-  const minRequiredMs = Math.floor(targetMs * 0.99);
+  const minRequiredMs = targetMs;
   const ok = actualWallClockMs >= minRequiredMs;
   return {
     ok,
@@ -79,7 +79,9 @@ export function checkDurationCompliance(actualWallClockMs, targetMs) {
     minRequiredMs,
     actualWallClockMs,
     ratio: targetMs > 0 ? Math.round((actualWallClockMs / targetMs) * 10000) / 10000 : 0,
-    reason: ok ? "Actual elapsed time met requested duration." : `Actual elapsed time (${actualWallClockMs} ms) fell short of requested duration (${targetMs} ms; min ${minRequiredMs} ms).`,
+    reason: ok
+      ? "Actual elapsed time met or exceeded requested duration."
+      : `Actual elapsed time (${actualWallClockMs} ms) fell short of requested duration (${targetMs} ms).`,
   };
 }
 
